@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jaime"
+version = "0.1.0"
+description = "Jaime (ジェミー) — MSFS 2024 SimConnect foundation for Python 3.13"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.13"
+authors = [
+    { name = "ysk424" },
+]
+dependencies = [
+    "simconnect-py313",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.setuptools]
+py-modules = []

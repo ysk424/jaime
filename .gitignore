@@ -1,0 +1,25 @@
+# Virtual environments
+.venv/
+venv/
+
+# Proprietary Microsoft SDK binaries (never commit)
+*.dll
+lib/*.dll
+
+# Local secrets and overrides
+.env
+.env.*
+*.local.json
+
+# Build / test artifacts
+build/
+dist/
+*.egg-info/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+*.pem
+*.key
