@@ -127,7 +127,7 @@ def play_beep(freq_hz: float, duration_s: float = 0.045, volume: float = 0.14) -
         t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float32)
         env = np.minimum(1.0, np.minimum(t / 0.006, (duration_s - t) / 0.008)).astype(np.float32)
         tone = (np.sin(2.0 * np.pi * freq_hz * t) * env * volume).astype(np.float32)
-        sd.play(tone, samplerate=sr, blocking=False)
+        play_audio(tone, sr)
     except Exception:
         pass
 
@@ -138,37 +138,46 @@ class MicRecorder:
     def __init__(self, device_idx: int, device_info: dict):
         self.device_idx = device_idx
         self.native_sr = int(device_info["default_samplerate"])
-        self.channels = 1 if device_info["max_input_channels"] >= 1 else 1
+        self.native_channels = max(1, min(2, int(device_info["max_input_channels"])))
         self._lock = threading.Lock()
-        self._chunks: list[np.ndarray] = []
-        self._stream: sd.InputStream | None = None
+        self._chunks: list[bytes] = []
+        self._stream: sd.RawInputStream | None = None
+        self._active_sr = TARGET_RECORD_SR
+        self._active_channels = 1
 
-    def _callback(self, indata: np.ndarray, frames: int, time_info, status) -> None:
-        if status:
-            pass
+    def _callback(self, indata, frames: int, time_info, status) -> None:
+        raw = bytes(indata)
         with self._lock:
-            self._chunks.append(indata[:, 0].copy())
+            self._chunks.append(raw)
 
     def start(self) -> None:
         with self._lock:
             self._chunks = []
-        # Try 16 kHz directly first; if device rejects it (common on WASAPI), fall back to native_sr.
-        for sr in (TARGET_RECORD_SR, self.native_sr):
+        # Try 16 kHz mono first, then native sample rate / channel count (WASAPI often requires native format).
+        attempts = [
+            (TARGET_RECORD_SR, 1),
+            (self.native_sr, 1),
+            (self.native_sr, self.native_channels),
+        ]
+        last_err: Exception | None = None
+        for sr, ch in attempts:
             try:
-                stream = sd.InputStream(
+                stream = sd.RawInputStream(
                     device=self.device_idx,
                     samplerate=sr,
-                    channels=1,
-                    dtype="float32",
+                    channels=ch,
+                    dtype="int16",
                     callback=self._callback,
                 )
                 stream.start()
                 self._stream = stream
                 self._active_sr = sr
+                self._active_channels = ch
                 return
-            except Exception:
+            except Exception as exc:
+                last_err = exc
                 continue
-        raise RuntimeError(f"マイク (device={self.device_idx}) の録音開始に失敗しました。")
+        raise RuntimeError(f"マイク (device={self.device_idx}) の録音開始に失敗しました: {last_err}")
 
     def stop_to_wav(self) -> tuple[bytes, float, float]:
         """Stop recording and return (wav_bytes, duration_sec, rms_level)."""
@@ -181,26 +190,30 @@ class MicRecorder:
                 stream.close()
 
         with self._lock:
-            chunks = self._chunks
+            raw_bytes = b"".join(self._chunks)
             self._chunks = []
 
-        if not chunks:
+        if not raw_bytes:
             return b"", 0.0, 0.0
 
-        mono = np.concatenate(chunks)
+        pcm = np.frombuffer(raw_bytes, dtype="<i2").astype(np.float32) / 32768.0
+        if self._active_channels > 1:
+            n_frames = len(pcm) // self._active_channels
+            pcm = pcm[: n_frames * self._active_channels].reshape(n_frames, self._active_channels).mean(axis=1)
+
         sr = self._active_sr
-        duration = len(mono) / float(sr)
-        rms = float(np.sqrt(np.mean(mono * mono))) if len(mono) > 0 else 0.0
+        duration = len(pcm) / float(sr)
+        rms = float(np.sqrt(np.mean(pcm * pcm))) if len(pcm) > 0 else 0.0
 
         # Downsample cleanly to 16 kHz if recorded at e.g. 48 kHz
-        if sr != TARGET_RECORD_SR and len(mono) > 1:
-            target_len = max(1, int(round(len(mono) * TARGET_RECORD_SR / sr)))
-            x_old = np.linspace(0.0, 1.0, len(mono), endpoint=False)
+        if sr != TARGET_RECORD_SR and len(pcm) > 1:
+            target_len = max(1, int(round(len(pcm) * TARGET_RECORD_SR / sr)))
+            x_old = np.linspace(0.0, 1.0, len(pcm), endpoint=False)
             x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
-            mono = np.interp(x_new, x_old, mono).astype(np.float32)
+            pcm = np.interp(x_new, x_old, pcm).astype(np.float32)
             sr = TARGET_RECORD_SR
 
-        pcm16 = np.clip(mono * 32767.0, -32768.0, 32767.0).astype("<i2")
+        pcm16 = np.clip(pcm * 32767.0, -32768.0, 32767.0).astype("<i2")
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
@@ -313,8 +326,17 @@ def synthesize_jaime_voice(
 
 
 def play_audio(samples: np.ndarray, samplerate: int, output_device: int | None = None) -> None:
-    """Play float32 audio via current Windows default output device (WASAPI/MME shared mode)."""
-    sd.play(samples, samplerate=samplerate, device=output_device, blocking=True)
+    """Play float32 audio via RawOutputStream on the current Windows default output device."""
+    arr = np.asarray(samples, dtype=np.float32)
+    channels = arr.shape[1] if arr.ndim == 2 else 1
+    pcm16 = np.clip(arr * 32767.0, -32768.0, 32767.0).astype("<i2").tobytes()
+    with sd.RawOutputStream(
+        samplerate=samplerate,
+        channels=channels,
+        dtype="int16",
+        device=output_device,
+    ) as stream:
+        stream.write(pcm16)
 
 
 def run_voice_loop(
