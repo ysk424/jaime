@@ -16,6 +16,7 @@
 | `vendor/simconnect-py313/` | MIT ライセンスの [patricksurry/pysimconnect](https://github.com/patricksurry/pysimconnect) をローカルフォークし、Python 3.13・MSFS 2024 向けに改修した依存ゼロのコア SimConnect パッケージ（単体で `pip install -e ./vendor/simconnect-py313` 可能） |
 | `pyproject.toml` | Jaime 基盤用プロジェクト定義（Python `>=3.13`） |
 | `test_simconnect.py` | MSFS 2024 との接続・読み取り・書き込み（`HEADING_BUG_SET`）を確認する最小 CLI テストスクリプト |
+| `test_ptt_hid.py` | MOZA MTQ Throttle Panel の Button 65（小指ボタン）の PUSH / RELEASE 検出を確認する最小 HID テストスクリプト |
 | `tests/test_foundation.py` | MSFS 未起動時でも実行できる単体テスト（DLL パス探索、Python 3.13 `ctypes` パッキング、Mock 疎通） |
 | `tools/check_public_tree.py` | 公開前の秘密情報・バイナリ（`.dll`）・個人パス混入チェック |
 
