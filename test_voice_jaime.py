@@ -65,9 +65,8 @@ JAIME_SYSTEM_PROMPT = (
 
 
 def load_gemini_api_key() -> str:
-    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+    # Prefer the live Windows User registry value first so already-open terminals
+    # pick up keys newly saved via tools/set_gemini_key.py without restarting the shell.
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg_key:
             val, _ = winreg.QueryValueEx(reg_key, "GEMINI_API_KEY")
@@ -75,6 +74,9 @@ def load_gemini_api_key() -> str:
                 return val.strip()
     except OSError:
         pass
+    env_key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
     raise RuntimeError(
         "環境変数 GEMINI_API_KEY が見つかりません。tools/set_gemini_key.py で登録してください。"
     )
