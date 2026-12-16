@@ -50,7 +50,14 @@ from test_ptt_hid import (
 DEFAULT_MIC_QUERY = "USB Microphone"
 DEFAULT_CHAT_MODEL = "gemini-flash-latest"
 DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
-DEFAULT_VOICE = "Kore"  # Clear, calm female voice suitable for Jaime Sommers
+DEFAULT_VOICE = "Vindemiatrix"  # Clear, gentle adult female voice suitable for Jaime Sommers
+AUDITION_VOICES = [
+    ("Vindemiatrix", DEFAULT_TTS_MODEL, "落ち着いた上品なお姉さん系"),
+    ("Achernar", DEFAULT_TTS_MODEL, "柔らかく明瞭なお姉さん系"),
+    ("Leda", DEFAULT_TTS_MODEL, "若々しく爽やかな女性系"),
+    ("Zephyr", DEFAULT_TTS_MODEL, "明るくハキハキした女性系"),
+    ("Despina", "gemini-2.5-flash-preview-tts", "滑らかで高めの女性系"),
+]
 TARGET_RECORD_SR = 16000
 MIN_HOLD_SECONDS = 0.25
 
@@ -528,6 +535,25 @@ def run_voice_loop(
         kernel32.CloseHandle(handle)
 
 
+def run_voice_audition() -> int:
+    """Play sample Jaime lines across curated female voices so the Captain can pick a favorite."""
+    api_key = load_gemini_api_key()
+    sample_text = "準備はすべて整っております、機長。いつでも出発できますよ。"
+    print("=== ジェイミー（お姉さんボイス）聴き比べオーディション ===")
+    print(f"セリフ: 「{sample_text}」\n", flush=True)
+    for idx, (voice_name, model_name, desc) in enumerate(AUDITION_VOICES, start=1):
+        print(f"[{idx}/{len(AUDITION_VOICES)}] voice={voice_name} ({desc} / model={model_name}) 生成中...", flush=True)
+        try:
+            audio, sr = synthesize_jaime_voice(api_key, sample_text, tts_model=model_name, voice_name=voice_name)
+            print(f"      -> 再生中...", flush=True)
+            play_audio(audio, sr)
+            time.sleep(0.5)
+        except Exception as exc:
+            print(f"      -> [NG] {exc}", file=sys.stderr, flush=True)
+    print("\n気に入った声は `--voice 名前`（Despina の場合は `--tts-model gemini-2.5-flash-preview-tts --voice Despina`）で指定できます。")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="副操縦士 Jaime Sommers（ジェイミー）PTT 音声対話テスト"
@@ -538,11 +564,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tts-model", default=DEFAULT_TTS_MODEL, help=f"音声合成モデル (デフォルト: {DEFAULT_TTS_MODEL})")
     parser.add_argument("--voice", default=DEFAULT_VOICE, help=f"声質名 (デフォルト: {DEFAULT_VOICE})")
     parser.add_argument("--list-devices", action="store_true", help="利用可能なマイク・スピーカー一覧を表示して終了")
+    parser.add_argument("--audition", action="store_true", help="女性ボイス候補5種類を順番に再生して聴き比べる")
     args = parser.parse_args(argv)
 
     if args.list_devices:
         list_audio_devices()
         return 0
+    if args.audition:
+        return run_voice_audition()
 
     try:
         return run_voice_loop(
