@@ -49,14 +49,14 @@ from test_ptt_hid import (
 
 DEFAULT_MIC_QUERY = "USB Microphone"
 DEFAULT_CHAT_MODEL = "gemini-flash-latest"
-DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
-DEFAULT_VOICE = "Vindemiatrix"  # Clear, gentle adult female voice suitable for Jaime Sommers
+DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+DEFAULT_VOICE = "Despina"  # Poised, clear adult female voice for Jaime Sommers
 AUDITION_VOICES = [
-    ("Vindemiatrix", DEFAULT_TTS_MODEL, "落ち着いた上品なお姉さん系"),
-    ("Achernar", DEFAULT_TTS_MODEL, "柔らかく明瞭なお姉さん系"),
-    ("Leda", DEFAULT_TTS_MODEL, "若々しく爽やかな女性系"),
-    ("Zephyr", DEFAULT_TTS_MODEL, "明るくハキハキした女性系"),
-    ("Despina", "gemini-2.5-flash-preview-tts", "滑らかで高めの女性系"),
+    ("Despina", "gemini-2.5-flash-preview-tts", "滑らかで落ち着いた大人の女性系（デフォルト）"),
+    ("Vindemiatrix", "gemini-3.8-flash-lite-tts", "落ち着いた上品なお姉さん系"),
+    ("Achernar", "gemini-3.8-flash-lite-tts", "柔らかく明瞭なお姉さん系"),
+    ("Leda", "gemini-3.8-flash-lite-tts", "若々しく爽やかな女性系"),
+    ("Zephyr", "gemini-3.8-flash-lite-tts", "明るくハキハキした女性系"),
 ]
 TARGET_RECORD_SR = 16000
 MIN_HOLD_SECONDS = 0.25
