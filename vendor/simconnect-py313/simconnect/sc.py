@@ -137,10 +137,16 @@ class SimConnect:
         return next(iter(simdata.values())) if simdata else None
 
     def get_simdata(self, simvars: SimVarsSpec, timeout_seconds: float = 1.0) -> SimData:
-        """Fetch a one-off snapshot of one or more SimVars."""
+        """Fetch a fresh one-off snapshot of one or more SimVars."""
         dd = DataDefinition.create(self, simvars)
         req_id = next(self._reqid_iter)
-        rx = dd.add_receiver(self, req_id)
+        got_reply = False
+
+        def _on_reply(_data: SimData) -> None:
+            nonlocal got_reply
+            got_reply = True
+
+        rx = dd.add_receiver(self, req_id, callback=_on_reply)
         try:
             self.RequestDataOnSimObject(
                 req_id,
@@ -153,7 +159,7 @@ class SimConnect:
                 1,
             )
             tmax = time() + max(0.05, float(timeout_seconds or 1.0))
-            while not dd.simdata:
+            while not got_reply:
                 remaining = tmax - time()
                 if remaining <= 0:
                     break
@@ -161,7 +167,11 @@ class SimConnect:
                     break
         finally:
             self.remove_receiver(rx)
-        return dd.simdata
+        if not got_reply:
+            return SimData()
+        snapshot = SimData()
+        snapshot.update(dd.simdata)
+        return snapshot
 
     def subscribe_simdata(
         self,

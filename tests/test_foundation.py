@@ -108,3 +108,79 @@ def test_datadef_pack_string256_accepts_python_str() -> None:
 def test_cli_mock_end_to_end() -> None:
     rc = test_simconnect.main(["--mock", "--heading", "270", "--timeout", "1.0"])
     assert rc == 0
+
+
+def test_get_simdata_fetches_fresh_value_on_repeated_calls() -> None:
+    """Regression test: repeated get_simdata() calls must wait for a fresh reply, not return cached data."""
+    import itertools
+    from simconnect.sc import SimConnect
+
+    sc = object.__new__(SimConnect)
+    sc._datadefs = {}
+    sc._reqid_iter = itertools.count()
+    sc._receivers = []
+    sc.verbose = False
+    sc.AddToDataDefinition = lambda *args, **kwargs: None
+
+    values = [1000.0, 2500.0]
+    last_req_id: list[int] = []
+
+    def fake_request(req_id, *args):
+        last_req_id.append(req_id)
+
+    # Test real callback path via DataDefinition.add_receiver
+    sc.RequestDataOnSimObject = fake_request
+    receive_calls = 0
+
+    def fake_receive_with_packet(timeout_seconds=None):
+        nonlocal receive_calls
+        receive_calls += 1
+        if not values:
+            return False
+        import ctypes
+        from simconnect.scdefs import RECV_SIMOBJECT_DATA
+
+        class FakePacket(ctypes.Structure):
+            _pack_ = 1
+            _fields_ = [
+                ("dwSize", ctypes.c_uint32),
+                ("dwVersion", ctypes.c_uint32),
+                ("dwID", ctypes.c_uint32),
+                ("dwRequestID", ctypes.c_uint32),
+                ("dwObjectID", ctypes.c_uint32),
+                ("dwDefineID", ctypes.c_uint32),
+                ("dwFlags", ctypes.c_uint32),
+                ("dwentrynumber", ctypes.c_uint32),
+                ("dwoutof", ctypes.c_uint32),
+                ("dwDefineCount", ctypes.c_uint32),
+                ("val", ctypes.c_double),
+            ]
+
+        pkt = FakePacket(
+            dwSize=ctypes.sizeof(FakePacket),
+            dwVersion=4,
+            dwID=8,
+            dwRequestID=last_req_id[-1],
+            dwObjectID=0,
+            dwDefineID=0,
+            dwFlags=0,
+            dwentrynumber=1,
+            dwoutof=1,
+            dwDefineCount=1,
+            val=values.pop(0),
+        )
+        recv = ctypes.cast(ctypes.byref(pkt), ctypes.POINTER(RECV_SIMOBJECT_DATA)).contents
+        handled = sum(r.receive(recv) for r in list(sc._receivers))
+        return handled > 0
+
+    sc.receive = fake_receive_with_packet
+
+    first = sc.get_simdata([{"name": "PLANE ALTITUDE", "units": "feet"}], timeout_seconds=0.2)
+    second = sc.get_simdata([{"name": "PLANE ALTITUDE", "units": "feet"}], timeout_seconds=0.2)
+    timed_out = sc.get_simdata([{"name": "PLANE ALTITUDE", "units": "feet"}], timeout_seconds=0.1)
+
+    assert first["PLANE ALTITUDE"] == 1000.0
+    assert second["PLANE ALTITUDE"] == 2500.0
+    assert receive_calls >= 3
+    assert not timed_out  # Must not return stale 2500.0 on timeout
+
