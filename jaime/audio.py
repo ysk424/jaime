@@ -66,6 +66,48 @@ def play_audio(samples: np.ndarray, samplerate: int, output_device: int | None =
         stream.write(pcm16)
 
 
+class StreamingPcmPlayer:
+    """Streams raw 16-bit mono PCM chunks directly to the current default speaker with minimal latency."""
+
+    def __init__(self, samplerate: int = 24000, output_device: int | None = None):
+        self.samplerate = samplerate
+        self.output_device = output_device
+        self._stream: sd.RawOutputStream | None = None
+        self._bytes_written = 0
+
+    def write(self, pcm16_bytes: bytes) -> None:
+        if not pcm16_bytes:
+            return
+        if self._stream is None:
+            self._stream = sd.RawOutputStream(
+                samplerate=self.samplerate,
+                channels=1,
+                dtype="int16",
+                device=self.output_device,
+            )
+            self._stream.start()
+        self._stream.write(pcm16_bytes)
+        self._bytes_written += len(pcm16_bytes)
+
+    def close(self) -> None:
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+            finally:
+                self._stream.close()
+                self._stream = None
+
+    @property
+    def bytes_written(self) -> int:
+        return self._bytes_written
+
+    def __enter__(self) -> StreamingPcmPlayer:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+
 def play_beep(freq_hz: float, duration_s: float = 0.04, volume: float = 0.14) -> None:
     """Play a subtle radio PTT click tone on the current default output device."""
     try:

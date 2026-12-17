@@ -237,3 +237,60 @@ def test_two_phase_crm_propose_then_approve_and_cancel() -> None:
         assert after_cancel is not None and after_cancel.ap_alt_bug_ft != 8000.0
     finally:
         monitor.stop()
+
+
+def test_live_brain_tool_handlers_and_session_end() -> None:
+    import asyncio
+    from jaime.live_brain import GeminiLiveBrain
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0)
+    try:
+        snap = _sample_snapshot(hdg=270.0, on_ground=False)
+        logs: list[str] = []
+
+        # 1. Propose AP action -> pending_confirmation, NOT executed yet
+        resp1, end1 = asyncio.run(
+            live._handle_tool_call(
+                {
+                    "id": "c1",
+                    "name": "propose_autopilot_actions",
+                    "args": {
+                        "sync_heading_to_current": True,
+                        "heading_mode": True,
+                        "readback_ja": "ヘディング270、HDGオン。チェック？",
+                    },
+                },
+                snap,
+                logs,
+            )
+        )
+        assert resp1["status"] == "pending_confirmation"
+        assert end1 is False
+        assert live.pending_proposal is not None and live.pending_proposal.heading_deg == 270
+
+        # 2. Approve -> executed & verified on MockSimConnect
+        resp2, end2 = asyncio.run(
+            live._handle_tool_call(
+                {"id": "c2", "name": "confirm_pending_autopilot", "args": {"decision": "approve"}},
+                snap,
+                logs,
+            )
+        )
+        assert resp2["status"] == "executed_ok"
+        assert end2 is False
+        assert live.pending_proposal is None
+        after = monitor.refresh_now()
+        assert after is not None and round(after.ap_hdg_bug_deg) == 270 and after.ap_hdg_lock is True
+
+        # 3. Explicit end_session
+        resp3, end3 = asyncio.run(
+            live._handle_tool_call({"id": "c3", "name": "end_session", "args": {}}, snap, logs)
+        )
+        assert resp3["status"] == "ending"
+        assert end3 is True
+    finally:
+        live.close()
+        monitor.stop()

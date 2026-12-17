@@ -48,10 +48,12 @@ py -3.13 -m venv .venv
 ```
 
 主なオプション：
+- `--mode live|rest`: 通信モード（デフォルト: `live` = **`gemini-4-live` 双方向音声ストリーミング**）
+- `--idle-timeout 25`: Live セッション無操作時の自動切断秒数（デフォルト: 25 秒、待機コスト 0 円）
 - `--pln <path>`: 特定の `.PLN` ファイルを指定（省略時はデスクトップの最新 `.pln` を自動読込）
 - `--button 65`: PTT ボタン番号（デフォルト: MOZA MTQ Throttle Panel の Button 65）
 - `--mic "USB Microphone"`: マイク検索語
-- `--voice Despina`: 音声合成ボイス（デフォルト: `Despina` / `gemini-2.5-flash-preview-tts`）
+- `--voice Despina`: 音声合成ボイス（デフォルト: `Despina`）
 - `--mock`: MSFS 2024 なしでオフライン動作確認
 
 ### 個別の単体検証ツール

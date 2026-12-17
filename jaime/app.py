@@ -1,4 +1,4 @@
-"""Jaime v0.1 main always-on co-pilot runtime (PTT + Glass Cockpit Telemetry + Flight Plan + AP Control)."""
+"""Jaime v0.1 main always-on co-pilot runtime (Gemini 4 Live API default + optional REST fallback)."""
 
 from __future__ import annotations
 
@@ -10,10 +10,19 @@ import urllib.error
 
 import sounddevice as sd
 
-from .audio import DEFAULT_MIC_QUERY, MicRecorder, find_input_device, list_audio_devices, play_audio, play_beep
+from .audio import (
+    DEFAULT_MIC_QUERY,
+    MicRecorder,
+    StreamingPcmPlayer,
+    find_input_device,
+    list_audio_devices,
+    play_audio,
+    play_beep,
+)
 from .autopilot import AutopilotController
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_TTS_MODEL, DEFAULT_VOICE, JaimeBrain, load_gemini_api_key
 from .flight_plan import FlightPlanStore
+from .live_brain import DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_LIVE_MODEL, GeminiLiveBrain
 from .ptt import DEFAULT_BUTTON, DEFAULT_PID, DEFAULT_VID, HidPttListener
 from .telemetry import TelemetryMonitor
 
@@ -40,13 +49,28 @@ def run_jaime(args: argparse.Namespace) -> int:
     )
     monitor.start()
     autopilot = AutopilotController(monitor=monitor)
-    brain = JaimeBrain(
-        api_key=api_key,
-        autopilot=autopilot,
-        chat_model=args.chat_model,
-        tts_model=args.tts_model,
-        voice_name=args.voice,
-    )
+
+    use_live = args.mode == "live"
+    live_brain: GeminiLiveBrain | None = None
+    rest_brain: JaimeBrain | None = None
+
+    if use_live:
+        live_brain = GeminiLiveBrain(
+            api_key=api_key,
+            autopilot=autopilot,
+            live_model=args.live_model,
+            voice_name=args.voice,
+            idle_timeout_s=args.idle_timeout,
+            on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
+        )
+    else:
+        rest_brain = JaimeBrain(
+            api_key=api_key,
+            autopilot=autopilot,
+            chat_model=args.chat_model,
+            tts_model=args.tts_model,
+            voice_name=args.voice,
+        )
 
     ptt = HidPttListener(vid=args.vid, pid=args.pid, button=args.button)
 
@@ -60,7 +84,12 @@ def run_jaime(args: argparse.Namespace) -> int:
         print("フライトプラン: 未検出（デスクトップに .pln を保存すると自動読込）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
     print(f"使用マイク  : [{mic_idx}] {mic_dev['name']} ({mic_api})")
-    print(f"Gemini      : {args.chat_model} + TTS {args.tts_model} (voice={args.voice})")
+    if use_live:
+        print(
+            f"Gemini Live : {args.live_model} (voice={args.voice} / オンデマンド自動接続・無操作 {args.idle_timeout:.0f}秒で自動切断)"
+        )
+    else:
+        print(f"Gemini REST : {args.chat_model} + TTS {args.tts_model} (voice={args.voice})")
     print("------------------------------------------------------------------------")
     print(f"Button {args.button} を押したまま話しかけ、離すとジェイミーが応答します。")
     print("AP操作は 1) 指示 -> 2) ジェイミー復唱 -> 3) 「チェック / OK / コレクト」で実行されます。")
@@ -71,15 +100,23 @@ def run_jaime(args: argparse.Namespace) -> int:
     busy = False
     ptt_down_at = 0.0
 
+    def has_pending() -> bool:
+        if live_brain is not None:
+            return live_brain.pending_proposal is not None
+        return rest_brain is not None and rest_brain.pending_proposal is not None
+
     def on_push() -> None:
         nonlocal recording, ptt_down_at
         if recording or busy:
             return
+        # Kick off Live WebSocket connect/setup immediately in background while Captain speaks (~0.7s hidden!)
+        if live_brain is not None:
+            live_brain.prewarm()
         play_beep(1050.0, 0.04)
         recorder.start()
         recording = True
         ptt_down_at = time.monotonic()
-        pending_tag = " [AP承認待ち]" if brain.pending_proposal is not None else ""
+        pending_tag = " [AP承認待ち]" if has_pending() else ""
         print(f"\n[{time.strftime('%H:%M:%S')}] [PTT ON ]{pending_tag} 録音中...", flush=True)
 
     def on_release() -> None:
@@ -96,31 +133,51 @@ def run_jaime(args: argparse.Namespace) -> int:
             return
 
         print(
-            f"[{time.strftime('%H:%M:%S')}] [PTT OFF] 録音完了 ({rec_sec:.2f}s, RMS={rms:.4f}) -> 思考中...",
+            f"[{time.strftime('%H:%M:%S')}] [PTT OFF] 録音完了 ({rec_sec:.2f}s, RMS={rms:.4f}) -> 送信中...",
             flush=True,
         )
         busy = True
         try:
-            # Refresh glass cockpit & flight plan immediately before reasoning
             snapshot = monitor.refresh_now(timeout_s=1.0) or monitor.get_snapshot()
             current_plan = pln_store.get_plan()
-            turn = brain.handle_audio(wav_bytes, snapshot=snapshot, flight_plan=current_plan)
 
-            if turn.action_log:
-                print(f"[{time.strftime('%H:%M:%S')}] {turn.action_log}", flush=True)
-            print(
-                f"[{time.strftime('%H:%M:%S')}] Jaime ({turn.chat_seconds:.2f}s): {turn.reply_text}",
-                flush=True,
+            if live_brain is not None:
+                with StreamingPcmPlayer(samplerate=24000) as player:
+                    turn = live_brain.handle_audio(
+                        wav_bytes,
+                        snapshot=snapshot,
+                        flight_plan=current_plan,
+                        on_audio_chunk=None if args.no_tts else player.write,
+                    )
+                for log_line in turn.action_logs:
+                    print(f"[{time.strftime('%H:%M:%S')}] {log_line}", flush=True)
+                fa_str = f"{turn.first_audio_ms:.0f}ms" if turn.first_audio_ms is not None else "n/a"
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Jaime (初声 {fa_str} / 計 {turn.total_ms/1000:.2f}s): "
+                    f"{turn.transcript or '(音声応答のみ)'}",
+                    flush=True,
+                )
+            else:
+                assert rest_brain is not None
+                turn = rest_brain.handle_audio(wav_bytes, snapshot=snapshot, flight_plan=current_plan)
+                if turn.action_log:
+                    print(f"[{time.strftime('%H:%M:%S')}] {turn.action_log}", flush=True)
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] Jaime ({turn.chat_seconds:.2f}s): {turn.reply_text}",
+                    flush=True,
+                )
+                if not args.no_tts:
+                    t_tts0 = time.monotonic()
+                    audio, sr = rest_brain.synthesize_speech(turn.reply_text)
+                    t_tts = time.monotonic() - t_tts0
+                    print(f"[{time.strftime('%H:%M:%S')}] [SPEAK  ] 再生中 (TTS {t_tts:.2f}s)...", flush=True)
+                    play_audio(audio, sr)
+
+            ready_note = (
+                "（AP承認待ち: 「チェック / OK / コレクト」または「キャンセル」）"
+                if has_pending()
+                else ""
             )
-
-            if not args.no_tts:
-                t_tts0 = time.monotonic()
-                audio, sr = brain.synthesize_speech(turn.reply_text)
-                t_tts = time.monotonic() - t_tts0
-                print(f"[{time.strftime('%H:%M:%S')}] [SPEAK  ] 再生中 (TTS {t_tts:.2f}s)...", flush=True)
-                play_audio(audio, sr)
-
-            ready_note = "（AP承認待ち: 「チェック / OK / コレクト」または「キャンセル」）" if brain.pending_proposal else ""
             print(f"[{time.strftime('%H:%M:%S')}] [READY  ] 待機中 {ready_note}", flush=True)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:240]
@@ -137,13 +194,23 @@ def run_jaime(args: argparse.Namespace) -> int:
     finally:
         if recording:
             recorder.stop_to_wav()
+        if live_brain is not None:
+            live_brain.close()
         monitor.stop()
     return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="副操縦士 Jaime Sommers（ジェイミー）v0.1 — MSFS 2024 音声コパイロット"
+        description="副操縦士 Jaime Sommers（ジェイミー）v0.1 — MSFS 2024 音声コパイロット (Gemini 4 Live)"
+    )
+    parser.add_argument("--mode", choices=["live", "rest"], default="live", help="通信モード (デフォルト: live)")
+    parser.add_argument("--live-model", default=DEFAULT_LIVE_MODEL, help=f"Live API モデル (デフォルト: {DEFAULT_LIVE_MODEL})")
+    parser.add_argument(
+        "--idle-timeout",
+        type=float,
+        default=DEFAULT_IDLE_TIMEOUT_SECONDS,
+        help=f"Live セッション自動切断までの無操作秒数 (デフォルト: {DEFAULT_IDLE_TIMEOUT_SECONDS:.0f})",
     )
     parser.add_argument("--pln", type=Path, default=None, help="読み込む .PLN フライトプランのパス（省略時はデスクトップの最新 .pln を自動読込）")
     parser.add_argument("--no-auto-pln", action="store_true", help="デスクトップの .pln 自動探索を無効化")
@@ -153,10 +220,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--button", type=int, default=DEFAULT_BUTTON, help=f"PTT ボタン番号 (デフォルト: {DEFAULT_BUTTON})")
     parser.add_argument("--vid", type=lambda s: int(s, 0), default=DEFAULT_VID, help=f"HID VID (デフォルト: 0x{DEFAULT_VID:04X})")
     parser.add_argument("--pid", type=lambda s: int(s, 0), default=DEFAULT_PID, help=f"HID PID (デフォルト: 0x{DEFAULT_PID:04X})")
-    parser.add_argument("--chat-model", default=DEFAULT_CHAT_MODEL, help=f"応答モデル (デフォルト: {DEFAULT_CHAT_MODEL})")
-    parser.add_argument("--tts-model", default=DEFAULT_TTS_MODEL, help=f"音声合成モデル (デフォルト: {DEFAULT_TTS_MODEL})")
+    parser.add_argument("--chat-model", default=DEFAULT_CHAT_MODEL, help=f"REST 応答モデル (デフォルト: {DEFAULT_CHAT_MODEL})")
+    parser.add_argument("--tts-model", default=DEFAULT_TTS_MODEL, help=f"REST 音声合成モデル (デフォルト: {DEFAULT_TTS_MODEL})")
     parser.add_argument("--voice", default=DEFAULT_VOICE, help=f"声質 (デフォルト: {DEFAULT_VOICE})")
-    parser.add_argument("--no-tts", action="store_true", help="音声合成をスキップしてテキスト表示のみにする")
+    parser.add_argument("--no-tts", action="store_true", help="音声再生をスキップしてテキスト表示のみにする")
     parser.add_argument("--mock", action="store_true", help="MSFS 2024 なしで MockSimConnect を使用する")
     parser.add_argument("--list-devices", action="store_true", help="音声デバイス一覧を表示して終了")
     return parser

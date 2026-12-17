@@ -14,7 +14,7 @@
 | `SimConnect.dll` | リポジトリへ同梱せず外部参照（`SIMCONNECT_DLL_PATH` / MSFS 2024 SDK 標準パス / `lib/SimConnect.dll`） | Microsoft のプロプライエタリ DLL を再配布せず、64-bit PE 検証付きで安全に読み込むため |
 | PTT 入力 | Windows 標準 HID API（`hid.dll` + `OVERLAPPED` 共有読み取り） | JoyToKey 等の常駐ツールを不要にし、32 ボタン上限（`winmm.dll`）を超えて 128 ボタン級スロットルに非競合対応 |
 | 音声入出力 | `sounddevice` の `RawInputStream` / `RawOutputStream`（WASAPI 共有モード） | MSFS 2024 や VR オーディオ（Virtual Desktop 等）と競合せず同時ミックス再生でき、NumPy 2.5 警告も回避 |
-| AI 推論・音声 | クラウド側 Gemini API（音声入力＋応答: `gemini-flash-latest`、`thinkingBudget=0` / TTS: `gemini-2.5-flash-preview-tts`） | VR 飛行中のローカル GPU / VRAM 消費をゼロに抑えつつ、約 2.5 秒で応答生成するため |
+| AI 推論・音声 | **Gemini 4 Live API（`gemini-4-live` / WebSocket 双方向音声ストリーミング）** ＋ オンデマンド自動接続＆無操作 25 秒自動切断（REST フォールバック併用） | VR 飛行中のローカル GPU / VRAM 消費をゼロに保ちつつ、初声まで約 **0.5〜0.9 秒**の高速応答と待機中コスト 0 円を両立するため |
 
 ---
 
