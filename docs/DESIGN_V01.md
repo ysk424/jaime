@@ -91,4 +91,4 @@
 
 - **v0.1（完了・実機確認フェーズ）**: 3 カテゴリー基盤、2 段階 CRM AP 操作、`.PLN` 連携、Web 検索、日英ドキュメント＆MIT 公開
 - **v0.2（飛行監視コールアウト）**: ローカル監視ループによる高度・降下率・ギア・フラップ等の能動コールアウト追加
-- **v0.3+（Gemini Decision 2 統合）**: ミリ秒応答の非生成型マルチモーダル判断モデル（Gemini Decision 2）を `telemetry.py` と制御層へ接続し、フランスの山岳空港（Courchevel / LFLJ 等）での自動進入・着陸支援へ挑戦
+- **v1.0 マイルストーン（Gemini Decision 2 統合 → LFLJ 着陸達成）**: ミリ秒応答の非生成型マルチモーダル判断モデル（Gemini Decision 2）を `telemetry.py` と制御層へ接続し、フランス・アルプスの山岳空港 **LFLJ（Courchevel Altiport）** への着陸を達成した時点で **v1.0** とする
