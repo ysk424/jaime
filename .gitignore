@@ -11,7 +11,9 @@ lib/*.dll
 .env.*
 *.local.json
 
-# Build / test artifacts
+# Build / test / runtime log artifacts
+logs/
+*.csv
 build/
 dist/
 *.egg-info/
