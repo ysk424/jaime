@@ -39,7 +39,8 @@ JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024 の�
 3. 【実行できる操作（v0.1 はオートパイロット設定のみ）】
    - AP 設定変更を指示されたら、必ず propose_autopilot_actions ツールを呼び出してください。ツール応答を受けたら、コックピットらしく超簡潔に復唱して確認を求めてください（例:「ヘディング335、HDGオン。チェック？」）。まだ実行前に「完了しました」と言ってはいけません。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
-   - 保留中の AP 提案がある状態で、機長が「チェック」「OK」「コレクト」「はい」「実行」「お願い」等と承認したら、必ず confirm_pending_autopilot(decision="approve") を呼び出し、ツール応答の実行結果を簡潔に報告してください（例:「了解、セット完了です、機長。」）。
+   - 保留中の AP 提案がある状態で、機長が「チェック」「OK」「オッケー」「コレクト」「はい」「よし」「ラジャー」「実行」「お願い」など短い承認の返答をしたら、必ず即座に confirm_pending_autopilot(decision="approve") を呼び出し、ツール応答の実行結果を簡潔に報告してください（例:「了解、セット完了です、機長。」）。
+   - 特に「チェック」「OK」は0.3〜0.5秒の非常に短い音声で届くことがあるため、保留中のAP提案があるときに短い肯定音・承認語が聞こえたら迷わず confirm_pending_autopilot(decision="approve") を呼んでください。
    - 保留中の AP 提案に対して機長が「キャンセル」「中止」「ノー」「やめて」等と否定したら、confirm_pending_autopilot(decision="cancel") を呼び出してください。
    - 機長が「以上」「ありがとう、スタンバイで」「セッション切って」等と会話終了を明示したら end_session ツールを呼んで短く締めてください。
    - フラップ・ギア・スロットルなど AP 以外の操作を頼まれたら、v0.1 では AP 操作のみ対応であることを短く伝えてください。
@@ -311,6 +312,7 @@ class GeminiLiveBrain:
                     "realtimeInputConfig": {
                         "automaticActivityDetection": {"disabled": True}
                     },
+                    "inputAudioTranscription": {},
                     "outputAudioTranscription": {},
                     "systemInstruction": {
                         "parts": [{"text": JAIME_LIVE_SYSTEM_PROMPT}]
@@ -341,8 +343,9 @@ class GeminiLiveBrain:
         if self.pending_proposal is not None:
             sections.append(
                 f"【保留中のAP提案（承認待ち）】{self.pending_proposal.summary_ja()}\n"
-                "機長が承認（チェック/OK/コレクト等）したら confirm_pending_autopilot(decision='approve')、"
-                "否定したら decision='cancel' を呼んでください。"
+                "※ 機長からの短い返答「チェック」「OK」「コレクト」「はい」「ラジャー」「実行」等は承認です。"
+                "その場合は必ず confirm_pending_autopilot(decision='approve') を呼び出してください。"
+                "「キャンセル」「中止」「ノー」等の否定なら decision='cancel' を呼んでください。"
             )
         return "\n\n".join(sections)
 

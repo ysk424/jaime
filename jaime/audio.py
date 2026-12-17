@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 import io
 import threading
+import time
 import wave
 
 import numpy as np
@@ -11,6 +13,9 @@ import sounddevice as sd
 
 DEFAULT_MIC_QUERY = "USB Microphone"
 TARGET_RECORD_SR = 16000
+PRE_ROLL_SECONDS = 0.20
+POST_ROLL_SECONDS = 0.15
+SILENCE_PAD_SECONDS = 0.15
 
 
 def find_input_device(query: str = DEFAULT_MIC_QUERY) -> tuple[int, dict]:
@@ -108,27 +113,52 @@ class StreamingPcmPlayer:
         self.close()
 
 
-def play_beep(freq_hz: float, duration_s: float = 0.04, volume: float = 0.14) -> None:
-    """Play a subtle radio PTT click tone on the current default output device."""
-    try:
-        sr = 24000
-        n = int(sr * duration_s)
-        t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float32)
-        env = np.minimum(1.0, np.minimum(t / 0.006, (duration_s - t) / 0.008)).astype(np.float32)
-        tone = (np.sin(2.0 * np.pi * freq_hz * t) * env * volume).astype(np.float32)
-        play_audio(tone, sr)
-    except Exception:
-        pass
+def play_beep(freq_hz: float, duration_s: float = 0.04, volume: float = 0.14, blocking: bool = False) -> None:
+    """Play a subtle radio PTT click tone on the current default output device (non-blocking by default)."""
+    def _worker() -> None:
+        try:
+            sr = 24000
+            n = int(sr * duration_s)
+            t = np.linspace(0.0, duration_s, n, endpoint=False, dtype=np.float32)
+            env = np.minimum(1.0, np.minimum(t / 0.006, (duration_s - t) / 0.008)).astype(np.float32)
+            tone = (np.sin(2.0 * np.pi * freq_hz * t) * env * volume).astype(np.float32)
+            play_audio(tone, sr)
+        except Exception:
+            pass
+
+    if blocking:
+        _worker()
+    else:
+        threading.Thread(target=_worker, name="jaime-beep", daemon=True).start()
 
 
 class MicRecorder:
-    """Captures mono audio via RawInputStream (zero NumPy 2.5 warnings) -> 16 kHz 16-bit WAV."""
+    """Always-ready ring-buffered mic recorder with zero-latency PTT capture, pre-roll, and post-roll.
 
-    def __init__(self, device_idx: int, device_info: dict):
+    Keeps the input stream warm in shared mode so even ultra-short commands like 'チェック' or 'OK'
+    never lose their opening or trailing syllables.
+    """
+
+    def __init__(
+        self,
+        device_idx: int,
+        device_info: dict,
+        pre_roll_s: float = PRE_ROLL_SECONDS,
+        post_roll_s: float = POST_ROLL_SECONDS,
+        silence_pad_s: float = SILENCE_PAD_SECONDS,
+    ):
         self.device_idx = device_idx
         self.native_sr = int(device_info["default_samplerate"])
         self.native_channels = max(1, min(2, int(device_info["max_input_channels"])))
+        self.pre_roll_s = max(0.0, pre_roll_s)
+        self.post_roll_s = max(0.0, post_roll_s)
+        self.silence_pad_s = max(0.0, silence_pad_s)
+
         self._lock = threading.Lock()
+        self._pre_roll: deque[bytes] = deque()
+        self._pre_roll_bytes = 0
+        self._max_pre_roll_bytes = 0
+        self._recording = False
         self._chunks: list[bytes] = []
         self._stream: sd.RawInputStream | None = None
         self._active_sr = TARGET_RECORD_SR
@@ -137,11 +167,19 @@ class MicRecorder:
     def _callback(self, indata, frames: int, time_info, status) -> None:
         raw = bytes(indata)
         with self._lock:
-            self._chunks.append(raw)
+            if self._recording:
+                self._chunks.append(raw)
+            elif self._max_pre_roll_bytes > 0:
+                self._pre_roll.append(raw)
+                self._pre_roll_bytes += len(raw)
+                while self._pre_roll_bytes > self._max_pre_roll_bytes and len(self._pre_roll) > 1:
+                    old = self._pre_roll.popleft()
+                    self._pre_roll_bytes -= len(old)
 
-    def start(self) -> None:
-        with self._lock:
-            self._chunks = []
+    def open_stream(self) -> None:
+        """Open and keep the microphone stream warm so PTT capture starts with 0ms latency."""
+        if self._stream is not None:
+            return
         attempts = [
             (TARGET_RECORD_SR, 1),
             (self.native_sr, 1),
@@ -161,22 +199,48 @@ class MicRecorder:
                 self._stream = stream
                 self._active_sr = sr
                 self._active_channels = ch
+                bytes_per_sec = sr * ch * 2
+                with self._lock:
+                    self._max_pre_roll_bytes = int(bytes_per_sec * self.pre_roll_s)
+                    self._pre_roll.clear()
+                    self._pre_roll_bytes = 0
                 return
             except Exception as exc:
                 last_err = exc
                 continue
-        raise RuntimeError(f"マイク (device={self.device_idx}) の録音開始に失敗しました: {last_err}")
+        raise RuntimeError(f"マイク (device={self.device_idx}) のストリーム開始に失敗しました: {last_err}")
 
-    def stop_to_wav(self) -> tuple[bytes, float, float]:
+    def close(self) -> None:
         stream = self._stream
         self._stream = None
+        with self._lock:
+            self._recording = False
+            self._chunks = []
+            self._pre_roll.clear()
+            self._pre_roll_bytes = 0
         if stream is not None:
             try:
                 stream.stop()
             finally:
                 stream.close()
 
+    def start(self) -> None:
+        if self._stream is None:
+            self.open_stream()
         with self._lock:
+            # Seed recording with pre-roll buffer so opening syllables ("チェッ...") are never clipped
+            self._chunks = list(self._pre_roll)
+            self._pre_roll.clear()
+            self._pre_roll_bytes = 0
+            self._recording = True
+
+    def stop_to_wav(self) -> tuple[bytes, float, float]:
+        if self.post_roll_s > 0 and self._recording:
+            # Capture trailing syllables ("...ク") briefly after button release
+            time.sleep(self.post_roll_s)
+
+        with self._lock:
+            self._recording = False
             raw_bytes = b"".join(self._chunks)
             self._chunks = []
 
@@ -198,6 +262,11 @@ class MicRecorder:
             x_new = np.linspace(0.0, 1.0, target_len, endpoint=False)
             pcm = np.interp(x_new, x_old, pcm).astype(np.float32)
             sr = TARGET_RECORD_SR
+
+        if self.silence_pad_s > 0:
+            pad_samples = int(sr * self.silence_pad_s)
+            pad = np.zeros(pad_samples, dtype=np.float32)
+            pcm = np.concatenate([pad, pcm, pad])
 
         pcm16 = np.clip(pcm * 32767.0, -32768.0, 32767.0).astype("<i2")
         buf = io.BytesIO()

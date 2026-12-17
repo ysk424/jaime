@@ -26,7 +26,7 @@ from .live_brain import DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_LIVE_MODEL, Gemini
 from .ptt import DEFAULT_BUTTON, DEFAULT_PID, DEFAULT_VID, HidPttListener
 from .telemetry import TelemetryMonitor
 
-MIN_HOLD_SECONDS = 0.25
+MIN_HOLD_SECONDS = 0.12
 
 
 def run_jaime(args: argparse.Namespace) -> int:
@@ -38,6 +38,7 @@ def run_jaime(args: argparse.Namespace) -> int:
     mic_idx, mic_dev = find_input_device(args.mic)
     mic_api = sd.query_hostapis(mic_dev["hostapi"])["name"]
     recorder = MicRecorder(mic_idx, mic_dev)
+    recorder.open_stream()
 
     pln_store = FlightPlanStore(pln_path=args.pln, auto_desktop=not args.no_auto_pln)
     plan = pln_store.get_plan()
@@ -109,13 +110,13 @@ def run_jaime(args: argparse.Namespace) -> int:
         nonlocal recording, ptt_down_at
         if recording or busy:
             return
-        # Kick off Live WebSocket connect/setup immediately in background while Captain speaks (~0.7s hidden!)
-        if live_brain is not None:
-            live_brain.prewarm()
-        play_beep(1050.0, 0.04)
+        # Start recording FIRST (0ms latency with 200ms pre-roll), then prewarm Live WS & async click tone
         recorder.start()
         recording = True
         ptt_down_at = time.monotonic()
+        if live_brain is not None:
+            live_brain.prewarm()
+        play_beep(1050.0, 0.035)
         pending_tag = " [AP承認待ち]" if has_pending() else ""
         print(f"\n[{time.strftime('%H:%M:%S')}] [PTT ON ]{pending_tag} 録音中...", flush=True)
 
@@ -194,6 +195,7 @@ def run_jaime(args: argparse.Namespace) -> int:
     finally:
         if recording:
             recorder.stop_to_wav()
+        recorder.close()
         if live_brain is not None:
             live_brain.close()
         monitor.stop()
