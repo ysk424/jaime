@@ -13,7 +13,7 @@
 | SimConnect 基盤 | `patricksurry/pysimconnect`（**MIT**）を `vendor/simconnect-py313/` としてローカルフォーク | `odwdinc/Python-SimConnect` は **AGPL-3.0** のため MIT 公開と非互換。MIT ベースから不要依存を除きゼロ依存コア化 |
 | `SimConnect.dll` | リポジトリへ同梱せず外部参照（`SIMCONNECT_DLL_PATH` / MSFS 2024 SDK 標準パス / `lib/SimConnect.dll`） | Microsoft のプロプライエタリ DLL を再配布せず、64-bit PE 検証付きで安全に読み込むため |
 | PTT 入力 | Windows 標準 HID API（`hid.dll` + `OVERLAPPED` 共有読み取り） | JoyToKey 等の常駐ツールを不要にし、32 ボタン上限（`winmm.dll`）を超えて 128 ボタン級スロットルに非競合対応 |
-| 音声入出力 | `sounddevice` の `RawInputStream` / `RawOutputStream`（WASAPI 共有モード） | MSFS 2024 や VR オーディオ（Virtual Desktop 等）と競合せず同時ミックス再生でき、NumPy 2.5 警告も回避 |
+| 音声入出力 | `sounddevice` の `RawInputStream` / `RawOutputStream`（WASAPI 共有モード）＋ 200 ms プリロール常時リングバッファ・150 ms ポストロール・前後 150 ms 無音パディング・非同期ビープ | MSFS 2024 / VR オーディオ（Virtual Desktop 等）と非競合で同時再生しつつ、「チェック」「OK」等の短い 1 単語でも頭切れ・語尾切れを完全に防ぐため（PTT 開始遅延 0.7 ms） |
 | AI 推論・音声 | **Gemini 4 Live API（`gemini-4-live` / WebSocket 双方向音声ストリーミング）** ＋ オンデマンド自動接続＆無操作 25 秒自動切断（REST フォールバック併用） | VR 飛行中のローカル GPU / VRAM 消費をゼロに保ちつつ、初声まで約 **0.5〜0.9 秒**の高速応答と待機中コスト 0 円を両立するため |
 
 ---
