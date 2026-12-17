@@ -1,4 +1,4 @@
-# Jaime（ジェミー）— SimConnect 通信基盤（Python 3.13 / MSFS 2024）
+# Jaime（ジェミー）v0.1 — MSFS 2024 Voice Co-pilot (PM)
 
 **[日本語](#日本語) | [English](#english)**
 
@@ -6,111 +6,95 @@
 
 ## 日本語
 
-本リポジトリは、MSFS 2024 用音声副操縦士プロジェクト **Jaime（ジェミー）** の**土台（MSFS 2024 と Python 3.13 を繋ぐ SimConnect 通信基盤）**です。
-※ 現フェーズでは意図的に通信基盤と疎通テストのみを収録しており、音声処理・Gemini API 連携・UI などのアプリ本体は含んでいません。
+**Jaime（ジェイミー / Jaime Sommers）** は、Microsoft Flight Simulator 2024（VR 飛行対応）向けの音声副操縦士（PM: Pilot Monitoring）アプリケーションです。
+ローカル PC の GPU / VRAM 負荷をほぼゼロに保ったまま、音声認識・判断・音声合成をクラウド側の Gemini API に任せ、ローカルは **SimConnect 常時監視・HID PTT 入力・音声入出力** のみを担当します。
 
-### 構成
+### v0.1 の 3 カテゴリー設計
 
-| パス | 役割 |
-|---|---|
-| `vendor/simconnect-py313/` | MIT ライセンスの [patricksurry/pysimconnect](https://github.com/patricksurry/pysimconnect) をローカルフォークし、Python 3.13・MSFS 2024 向けに改修した依存ゼロのコア SimConnect パッケージ（単体で `pip install -e ./vendor/simconnect-py313` 可能） |
-| `pyproject.toml` | Jaime 基盤用プロジェクト定義（Python `>=3.13`） |
-| `test_simconnect.py` | MSFS 2024 との接続・読み取り・書き込み（`HEADING_BUG_SET`）を確認する最小 CLI テストスクリプト |
-| `test_ptt_hid.py` | MOZA MTQ Throttle Panel の Button 65（小指ボタン）の PUSH / RELEASE 検出を確認する最小 HID テストスクリプト |
-| `tests/test_foundation.py` | MSFS 未起動時でも実行できる単体テスト（DLL パス探索、Python 3.13 `ctypes` パッキング、Mock 疎通） |
-| `tools/check_public_tree.py` | 公開前の秘密情報・バイナリ（`.dll`）・個人パス混入チェック |
+1. **カテゴリー1：ジェイミーの知識 ＋ フライトプラン**
+   - Gemini の世界知識＋必要時の Web 検索（Google Search Grounding：`「下に見える島はなにかな？」` 等に現在座標付きで回答）
+   - MSFS 2024 EFB の `.PLN` XML フライトプランを自動読込・更新検知（デフォルトはデスクトップの最新 `.pln`、または `--pln` で指定）
+2. **カテゴリー2：副操縦士用グラスコックピット（リアルタイム・テレメトリー）**
+   - Python 3.13 + MIT フォーク [vendor/simconnect-py313](vendor/simconnect-py313/) により、MSFS 2024 の計器情報（位置・高度 MSL/AGL・速度・昇降率・磁方位・姿勢・AP 状態＆目標値・フラップ・ギア等）を常時監視
+3. **カテゴリー3：実行できる操作（v0.1 はオートパイロット操作のみ ＋ 2段階 CRM 確認）**
+   - 機長の指示（例：`「ジェイミー、現在の進行方向をヘディングモードにして、ヘディングモードをオンにして」`）に対し、ジェイミーはまず **設定内容を復唱（リードバック）して確認を求めます**（この時点では未実行）。
+   - 機長が **`「チェック」` / `「OK」` / `「コレクト」`** 等で承認すると SimConnect で実行し、再読み取り検証して完了報告します（`「キャンセル」` で破棄）。
+   - 対応 AP 操作：`HDG`（数値／現在方位同期）、`HDGモード`、`ALT`（数値／現在高度同期）、`ALTモード`、`VS`、`VSモード`、`NAVモード`、`APマスター`（安全範囲チェック・地上 AP Master 誤投入ガード付き）。
 
-> **ライセンス選定について**: 有名な `odwdinc/Python-SimConnect` は **AGPL-3.0** であるため、MIT ライセンスで公開する本プロジェクトでは **MIT ライセンス**の `patricksurry/pysimconnect` をベースにフォークし、不要な Web UI / CLI 依存を取り除いて Python 3.13＋MSFS 2024 向けに整備しています。
-
-### Python 3.13 ＆ MSFS 2024 向け主な改修点
-
-1. **ビルド・リソース管理の刷新**: `setup.py` / `pkg_resources` / `distutils` を使わず PEP 621 / PEP 639 準拠の `pyproject.toml`（`setuptools>=77`）に統一。`scvars.json` 読み込みを `importlib.resources` + `with` 句へ変更し、ファイルハンドルリークや非推奨警告を解消。
-2. **Python 3.13 `ctypes` の厳格化対応**:
-   - `DispatchProc` コールバックをインスタンスに保持して GC 安全性と性能を確保
-   - `STRING256` 書き込み時の `str` → UTF-8 `bytes` 変換を追加
-   - `send_event()` のペイロードを 32-bit 符号なし `DWORD` に安全変換
-   - MSFS 2024 SDK の新旧 `SimConnect.dll` で廃止された旧 FSX エクスポートが欠けていても初期化が落ちないよう任意シンボルを安全バインド（必須コア 8 関数は厳格チェック）
-3. **64-bit `SimConnect.dll` の柔軟な探索と検証**:
-   - プロプライエタリな `SimConnect.dll` はリポジトリに含めず、以下の優先順で自動探索＋64-bit PE アーキテクチャ検証を行います：
-     1. `SimConnect(dll_path=...)` または `--dll` 引数
-     2. 環境変数 `SIMCONNECT_DLL_PATH`
-     3. MSFS 2024 SDK / MSFS 2024 標準インストール先（`%MSFS2024_SDK%`、`C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll`、`C:\XboxGames\Microsoft Flight Simulator 2024\Content\SimConnect.dll`、Steam 版パス等）
-     4. リポジトリ内 `lib\SimConnect.dll`（`.gitignore` 対象）
+### 将来ロードマップ（v0.2+）
+- `jaime/telemetry.py` と `jaime/autopilot.py` を対話層から分離しているため、今後は **Gemini Decision 2**（ミリ秒応答の非生成型マルチモーダル判断モデル）を組み合わせた山岳空港（Courchevel 等）の自動着陸支援へ拡張できる設計です。
 
 ### セットアップ（Python 3.13）
 
 ```powershell
-# 1. Python 3.13 の仮想環境を作成
+# 1. Python 3.13 仮想環境を構築してインストール
 py -3.13 -m venv .venv
-
-# 2. ローカルフォークした simconnect-py313 と開発ツールをインストール
 .\.venv\Scripts\python.exe -m pip install -U pip setuptools wheel
-.\.venv\Scripts\python.exe -m pip install -e .\vendor\simconnect-py313
+.\.venv\Scripts\python.exe -m pip install -e .\vendor\simconnect-py313 --no-build-isolation
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]" --no-build-isolation
+
+# 2. Gemini API キーを Windows ユーザー環境変数へ安全に永続登録（チャットや Git に出さない）
+.\.venv\Scripts\python.exe tools\set_gemini_key.py
+
+# 3. 64-bit SimConnect.dll を配置
+#    MSFS 2024 SDK 標準パス (C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll) または
+#    SIMCONNECT_DLL_PATH 環境変数、あるいは Git 対象外の lib\SimConnect.dll に配置
 ```
 
-### `SimConnect.dll` の配置方法（MSFS 2024 SDK）
-
-1. MSFS 2024 の開発者モード（Developer Mode）メニュー **Help → SDK Installer (Core)** から **MSFS 2024 SDK** をインストールします（標準インストール先: `C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll`）。
-2. 標準パス以外に置いた場合は、以下のいずれかで指定します：
-   - **方法 A（環境変数）**:
-     ```powershell
-     $env:SIMCONNECT_DLL_PATH = "C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll"
-     ```
-   - **方法 B（リポジトリ内のローカル配置・Git 管理対象外）**:
-     `lib\SimConnect.dll` に 64-bit 版 `SimConnect.dll` をコピーする。
-   - **方法 C（実行時引数）**:
-     `--dll "C:\path\to\SimConnect.dll"` を渡す。
-
-### 疎通テストの実行
-
-#### MSFS 2024 起動状態での実機テスト
-
-MSFS 2024 を起動し、任意の機体でフライト画面に入った状態で実行します：
+### 起動方法（Jaime v0.1）
 
 ```powershell
-# 接続確認 + TITLE / 高度 / 磁方位読み取り + HEADING_BUG_SET(270°) 書き込み＆再読み取り確認
-.\.venv\Scripts\python.exe test_simconnect.py
-
-# 角度や DLL パスを指定する場合
-.\.venv\Scripts\python.exe test_simconnect.py --heading 090 --dll "C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll"
-
-# 読み取りのみ確認したい場合
-.\.venv\Scripts\python.exe test_simconnect.py --no-write
+.\.venv\Scripts\python.exe run_jaime.py
 ```
 
-#### MSFS 2024 未起動時のオフライン検証
+主なオプション：
+- `--pln <path>`: 特定の `.PLN` ファイルを指定（省略時はデスクトップの最新 `.pln` を自動読込）
+- `--button 65`: PTT ボタン番号（デフォルト: MOZA MTQ Throttle Panel の Button 65）
+- `--mic "USB Microphone"`: マイク検索語
+- `--voice Despina`: 音声合成ボイス（デフォルト: `Despina` / `gemini-2.5-flash-preview-tts`）
+- `--mock`: MSFS 2024 なしでオフライン動作確認
+
+### 個別の単体検証ツール
+- `test_simconnect.py`: MSFS 2024 SimConnect 接続・読み取り・`HEADING_BUG_SET` 書き込み検証
+- `test_ptt_hid.py`: MOZA MTQ Button 65 の PUSH / RELEASE 検出検証
+- `test_voice_jaime.py`: PTT ＋ マイク ＋ Gemini 音声対話の単体テスト（`--audition` で声の聴き比べ可）
+- `log_telemetry.py`: 30 秒間隔（`--interval` 可変）の飛行テレメトリー CSV 記録ツール
+- `test_ap_button65.py`: 滑走路上での Button 65 → AP 目標値書き込み＆再読み取りテスト
+
+### テストと公開前監査
 
 ```powershell
-.\.venv\Scripts\python.exe test_simconnect.py --mock
-.\.venv\Scripts\python.exe -W error -m pytest
+.\.venv\Scripts\python.exe -W error -m pytest -v
+.\.venv\Scripts\python.exe tools\check_public_tree.py
+.\.venv\Scripts\python.exe tools\check_public_tree.py --history
 ```
 
 ### ライセンス
 
-アプリケーションおよび本フォークの改修コードは **MIT License** です（[LICENSE](LICENSE) / [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。
+アプリケーションおよびローカルフォーク `vendor/simconnect-py313` のコードは **MIT License** です（[LICENSE](LICENSE) / [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)）。Microsoft の `SimConnect.dll` は同梱しません。
 
 ---
 
 ## English
 
-This repository provides the **SimConnect communication foundation** for **Jaime**, a voice co-pilot project for **Microsoft Flight Simulator 2024** running on **Python 3.13**.
-At this foundation stage, it intentionally contains only the vendored Python 3.13 SimConnect package (`vendor/simconnect-py313`), minimal CLI connectivity test (`test_simconnect.py`), and offline unit tests—no audio, TTS, Gemini API, or UI code.
+**Jaime (Jaime Sommers) v0.1** is an MIT-licensed voice co-pilot (Pilot Monitoring) for **Microsoft Flight Simulator 2024** (VR-friendly, zero local GPU/VRAM overhead) built on **Python 3.13** and **Gemini API**.
+
+### 3-Category Architecture (v0.1)
+
+1. **Knowledge & Flight Plan**: Gemini world knowledge + on-demand Google Search grounding (`web_search` tool for landmarks/islands below current coordinates) + auto-reloading MSFS 2024 EFB `.PLN` XML flight plans.
+2. **Co-pilot Glass Cockpit (Telemetry)**: Continuous lightweight SimConnect polling via the vendored zero-dependency MIT package `vendor/simconnect-py313`.
+3. **Confirmed Autopilot Control (v0.1)**: Two-phase CRM safety workflow—Jaime reads back proposed AP settings (HDG / ALT / VS / NAV / AP Master, including syncing heading to current magnetic heading) and only executes on SimConnect after the Captain confirms (`"チェック"` / `"OK"` / `"コレクト"`), followed by read-back verification.
 
 ### Quick Start
 
 ```powershell
 py -3.13 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e .\vendor\simconnect-py313
+.\.venv\Scripts\python.exe -m pip install -e .\vendor\simconnect-py313 --no-build-isolation
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]" --no-build-isolation
+.\.venv\Scripts\python.exe tools\set_gemini_key.py
 
-# Offline verification
-.\.venv\Scripts\python.exe test_simconnect.py --mock
-.\.venv\Scripts\python.exe -W error -m pytest
-
-# Live MSFS 2024 test (with MSFS 2024 running in flight)
-$env:SIMCONNECT_DLL_PATH = "C:\MSFS 2024 SDK\SimConnect SDK\lib\SimConnect.dll"
-.\.venv\Scripts\python.exe test_simconnect.py --heading 270
+# Run Jaime v0.1 (with MSFS 2024 running)
+.\.venv\Scripts\python.exe run_jaime.py
 ```
 
-Licensed under the **MIT License** ([LICENSE](LICENSE)). `SimConnect.dll` is proprietary to Microsoft and is not redistributed here.
+Licensed under the **MIT License** ([LICENSE](LICENSE)). `SimConnect.dll` is proprietary to Microsoft and is not distributed in this repository.

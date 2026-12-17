@@ -202,6 +202,31 @@ class MockSimConnect:
             self._overrides["BAROMETER PRESSURE"] = float(self._overrides.get("BAROMETER PRESSURE", 1013.25)) - 0.34
         elif evt == "HEADING_BUG_SET":
             self._overrides["AUTOPILOT HEADING LOCK DIR"] = float(int(data) % 360)
+        elif evt == "AP_ALT_VAR_SET_ENGLISH":
+            self._overrides["AUTOPILOT ALTITUDE LOCK VAR"] = float(data)
+        elif evt == "AP_VS_VAR_SET_ENGLISH":
+            signed = int(data) if int(data) < 0x80000000 else int(data) - 0x100000000
+            self._overrides["AUTOPILOT VERTICAL HOLD VAR"] = float(signed)
+        elif evt in ("AP_PANEL_HEADING_ON", "AP_HDG_HOLD_ON"):
+            self._overrides["AUTOPILOT HEADING LOCK"] = 1
+        elif evt in ("AP_PANEL_HEADING_OFF", "AP_HDG_HOLD_OFF"):
+            self._overrides["AUTOPILOT HEADING LOCK"] = 0
+        elif evt == "AP_ALT_HOLD_ON":
+            self._overrides["AUTOPILOT ALTITUDE LOCK"] = 1
+        elif evt == "AP_ALT_HOLD_OFF":
+            self._overrides["AUTOPILOT ALTITUDE LOCK"] = 0
+        elif evt == "AP_VS_ON":
+            self._overrides["AUTOPILOT VERTICAL HOLD"] = 1
+        elif evt == "AP_VS_OFF":
+            self._overrides["AUTOPILOT VERTICAL HOLD"] = 0
+        elif evt == "AP_NAV1_HOLD_ON":
+            self._overrides["AUTOPILOT NAV1 LOCK"] = 1
+        elif evt == "AP_NAV1_HOLD_OFF":
+            self._overrides["AUTOPILOT NAV1 LOCK"] = 0
+        elif evt == "AUTOPILOT_ON":
+            self._overrides["AUTOPILOT MASTER"] = 1
+        elif evt == "AUTOPILOT_OFF":
+            self._overrides["AUTOPILOT MASTER"] = 0
         elif evt == "HEADING_BUG_INC":
             self._overrides["AUTOPILOT HEADING LOCK DIR"] = (
                 float(self._overrides.get("AUTOPILOT HEADING LOCK DIR", 0.0)) + 1.0

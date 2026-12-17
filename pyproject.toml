@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "jaime"
 version = "0.1.0"
-description = "Jaime (ジェミー) — MSFS 2024 SimConnect foundation for Python 3.13"
+description = "Jaime (ジェミー) v0.1 — MSFS 2024 Voice Co-pilot (PM) for Python 3.13"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -15,13 +15,14 @@ authors = [
 ]
 dependencies = [
     "simconnect-py313",
-]
-
-[project.optional-dependencies]
-voice = [
     "sounddevice>=0.5",
     "numpy>=2.0",
 ]
+
+[project.scripts]
+jaime = "jaime.app:main"
+
+[project.optional-dependencies]
 dev = [
     "pytest>=8.0",
 ]
@@ -30,5 +31,5 @@ dev = [
 testpaths = ["tests"]
 pythonpath = ["."]
 
-[tool.setuptools]
-py-modules = []
+[tool.setuptools.packages.find]
+include = ["jaime*"]
