@@ -41,7 +41,6 @@ def run_jaime(args: argparse.Namespace) -> int:
     recorder.open_stream()
 
     pln_store = FlightPlanStore(pln_path=args.pln, auto_desktop=not args.no_auto_pln)
-    plan = pln_store.get_plan()
 
     monitor = TelemetryMonitor(
         poll_interval_s=args.poll_interval,
@@ -49,6 +48,7 @@ def run_jaime(args: argparse.Namespace) -> int:
         use_mock=args.mock,
     )
     monitor.start()
+    plan = pln_store.get_plan(simconnect_pln_path=monitor.get_active_flight_plan_path())
     autopilot = AutopilotController(monitor=monitor)
 
     use_live = args.mode == "live"
@@ -80,9 +80,14 @@ def run_jaime(args: argparse.Namespace) -> int:
     print("========================================================================")
     print(f"SimConnect  : {'MOCK' if args.mock else ('接続済' if monitor.connected else '待機中（MSFS起動で自動接続）')}")
     if plan is not None:
-        print(f"フライトプラン: {plan.source_path.name} ({plan.departure_id} -> {plan.destination_id}, {plan.fp_type})")
+        src_labels = {"simconnect": "SimConnect自動取得", "desktop": "デスクトップ", "explicit": "手動指定"}
+        src_lbl = src_labels.get(pln_store.source_kind, pln_store.source_kind)
+        print(
+            f"フライトプラン: [{src_lbl}] {plan.source_path.name} "
+            f"({plan.departure_id} -> {plan.destination_id}, {plan.fp_type})"
+        )
     else:
-        print("フライトプラン: 未検出（デスクトップに .pln を保存すると自動読込）")
+        print("フライトプラン: 未検出（MSFS 2024 でフライト/ミッション開始すると自動取得します）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
     print(f"使用マイク  : [{mic_idx}] {mic_dev['name']} ({mic_api})")
     if use_live:
@@ -140,7 +145,8 @@ def run_jaime(args: argparse.Namespace) -> int:
         busy = True
         try:
             snapshot = monitor.refresh_now(timeout_s=1.0) or monitor.get_snapshot()
-            current_plan = pln_store.get_plan()
+            sc_pln = monitor.query_active_flight_plan_path(timeout_s=0.4)
+            current_plan = pln_store.get_plan(simconnect_pln_path=sc_pln)
 
             if live_brain is not None:
                 with StreamingPcmPlayer(samplerate=24000) as player:

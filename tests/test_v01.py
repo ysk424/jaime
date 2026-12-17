@@ -294,3 +294,90 @@ def test_live_brain_tool_handlers_and_session_end() -> None:
     finally:
         live.close()
         monitor.stop()
+
+
+def test_parse_ifr_mission_pln_and_simconnect_priority(tmp_path: Path) -> None:
+    ifr_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<SimBase.Document>
+    <FlightPlan.FlightPlan>
+        <DepartureID>OMAL</DepartureID>
+        <DestinationID>OBBI</DestinationID>
+        <Title>OMAL - OBBI</Title>
+        <Descr>Flight from OMAL to OBBI</Descr>
+        <FPType>IFR</FPType>
+        <CruisingAlt>14000.000</CruisingAlt>
+        <DepartureDetails>
+            <RunwayNumberFP>19</RunwayNumberFP>
+            <DepartureFP>ROVO1J</DepartureFP>
+        </DepartureDetails>
+        <ATCWaypoint id="SIXIV"><ATCWaypointType>Intersection</ATCWaypointType></ATCWaypoint>
+        <ATCWaypoint id="KINID"><ATCWaypointType>Intersection</ATCWaypointType></ATCWaypoint>
+        <ArrivalDetails>
+            <RunwayNumberFP>12</RunwayNumberFP>
+            <RunwayDesignatorFP>LEFT</RunwayDesignatorFP>
+        </ArrivalDetails>
+        <ApproachDetails>
+            <ApproachTypeFP>ILS</ApproachTypeFP>
+            <RunwayNumberFP>12</RunwayNumberFP>
+            <RunwayDesignatorFP>LEFT</RunwayDesignatorFP>
+            <TransitionFP>BHR</TransitionFP>
+        </ApproachDetails>
+    </FlightPlan.FlightPlan>
+</SimBase.Document>
+"""
+    sc_pln = tmp_path / "CUSTOMFLIGHT.PLN"
+    sc_pln.write_text(ifr_xml, encoding="utf-8")
+    desktop_pln = tmp_path / "desktop.PLN"
+    desktop_pln.write_text(SAMPLE_MSFS2024_PLN, encoding="utf-8")
+
+    plan = parse_pln_file(sc_pln)
+    assert plan.departure_id == "OMAL"
+    assert plan.destination_id == "OBBI"
+    assert plan.fp_type == "IFR"
+    assert plan.cruising_alt_ft == 14000.0
+    assert plan.departure_runway == "19"
+    assert plan.departure_proc == "ROVO1J"
+    assert plan.arrival_runway == "12L"
+    assert plan.approach_type == "ILS"
+    assert plan.approach_runway == "12L"
+    assert plan.approach_transition == "BHR"
+
+    prompt = plan.to_prompt_text()
+    assert "SID ROVO1J" in prompt
+    assert "ILS RWY 12L" in prompt
+    assert "Transition BHR" in prompt
+
+    # Priority: SimConnect path beats desktop fallback, explicit beats SimConnect
+    store = FlightPlanStore(pln_path=None, auto_desktop=False)
+    loaded = store.get_plan(simconnect_pln_path=sc_pln)
+    assert loaded is not None and loaded.destination_id == "OBBI"
+    assert store.source_kind == "simconnect"
+
+    explicit_store = FlightPlanStore(pln_path=desktop_pln, auto_desktop=False)
+    loaded_exp = explicit_store.get_plan(simconnect_pln_path=sc_pln)
+    assert loaded_exp is not None and loaded_exp.destination_id == "OMAL"
+    assert explicit_store.source_kind == "explicit"
+
+
+def test_gps_glass_cockpit_formatting() -> None:
+    snap = TelemetrySnapshot.from_simdata(
+        {
+            "TITLE": "Microsoft Vision Jet Executive Seating",
+            "PLANE ALTITUDE": 14000.0,
+            "GPS IS ACTIVE FLIGHT PLAN": 1,
+            "GPS FLIGHT PLAN WP COUNT": 15.0,
+            "GPS FLIGHT PLAN WP INDEX": 4.0,
+            "GPS WP PREV ID": "SUVDU",
+            "GPS WP NEXT ID": "GIDOB",
+            "GPS WP DISTANCE": 18520.0,
+            "GPS WP DESIRED TRACK": 312.0,
+            "GPS WP ETE": 185.0,
+            "GPS ETE": 2400.0,
+        }
+    )
+    txt = snap.to_glass_cockpit_text()
+    assert "SUVDU -> GIDOB" in txt
+    assert "4/15" in txt
+    assert "10.0 NM" in txt
+    assert "312°" in txt
+
