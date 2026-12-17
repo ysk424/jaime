@@ -6,10 +6,12 @@ venv/
 *.dll
 lib/*.dll
 
-# Local secrets and overrides
+# Local secrets and private notes (never commit)
 .env
 .env.*
 *.local.json
+*.local.md
+docs/private/
 
 # Build / test / runtime log artifacts
 logs/
