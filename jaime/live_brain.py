@@ -1,4 +1,4 @@
-"""Gemini 4 Live API brain for Jaime Sommers: on-demand WebSocket, streaming audio, and idle auto-disconnect."""
+"""Gemini 4 Live API brain for Jaime Sommers: on-demand WebSocket, instant AP/ILS execution, and mission reset."""
 
 from __future__ import annotations
 
@@ -16,14 +16,22 @@ import urllib.request
 import websockets
 from websockets.exceptions import ConnectionClosed
 
-from .autopilot import AutopilotController, AutopilotProposal, validate_proposal
+from .airports import AirportDatabase
+from .autopilot import (
+    AutopilotController,
+    AutopilotProposal,
+    normalize_runway_code,
+    parse_ils_search_result,
+    parse_latlon_search_result,
+    resolve_direct_to_target,
+    validate_proposal,
+)
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_VOICE, _clean_for_speech
-from .flight_plan import FlightPlan
-from .telemetry import TelemetrySnapshot
+from .flight_plan import FlightPlan, FlightPlanStore
+from .telemetry import TelemetrySnapshot, haversine_nm, initial_bearing_deg
 
 DEFAULT_LIVE_MODEL = "gemini-4-live"
 DEFAULT_IDLE_TIMEOUT_SECONDS = 25.0
-PENDING_IDLE_TIMEOUT_SECONDS = 45.0
 LIVE_WS_ENDPOINT = (
     "wss://generativelanguage.googleapis.com/ws/"
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
@@ -35,15 +43,19 @@ JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024 の�
 
 あなたの能力は次の3カテゴリーです：
 1. 【知識とフライトプラン】あなたの世界知識・航空知識と、毎ターン添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールを呼んで調べてから答えてください。
-2. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・AP状態は必ず添付データに基づいて正確に答えてください。
-3. 【実行できる操作（v0.1 はオートパイロット設定のみ）】
-   - AP 設定変更を指示されたら、必ず propose_autopilot_actions ツールを呼び出してください。ツール応答を受けたら、コックピットらしく超簡潔に復唱して確認を求めてください（例:「ヘディング335、HDGオン。チェック？」）。まだ実行前に「完了しました」と言ってはいけません。
+   - フライトプランが「未読み込み」の場合や、機長から「フライトプランを読み直して」「再確認して」と求められた場合は、まず reload_flight_plan ツールを呼んで最新プランを再取得してください。それでも未取得なら過去のフライトの記憶を当てはめず、ライブGPS情報だけで分かる範囲を答えてください。
+   - 空港の4桁ICAOコード（例: RJTT, OMDB, OMAL, LFLJ）の座標・標高・現在地からの方位や距離を聞かれたとき、または確認したいときは lookup_airport_coordinates ツールを呼び出してください。
+2. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態は必ず添付データに基づいて正確に答えてください。
+3. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
+   - 復唱して確認を求める必要はありません。指示を受けたら直ちにツールを呼んで実行してください。
+   - ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター・NAV1/ILS周波数（数値指定）・コース変更を指示されたら、即座に set_autopilot_actions ツールを呼び出してください。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
-   - 保留中の AP 提案がある状態で、機長が「チェック」「OK」「オッケー」「コレクト」「はい」「よし」「ラジャー」「実行」「お願い」など短い承認の返答をしたら、必ず即座に confirm_pending_autopilot(decision="approve") を呼び出し、ツール応答の実行結果を簡潔に報告してください（例:「了解、セット完了です、機長。」）。
-   - 特に「チェック」「OK」は0.3〜0.5秒の非常に短い音声で届くことがあるため、保留中のAP提案があるときに短い肯定音・承認語が聞こえたら迷わず confirm_pending_autopilot(decision="approve") を呼んでください。
-   - 保留中の AP 提案に対して機長が「キャンセル」「中止」「ノー」「やめて」等と否定したら、confirm_pending_autopilot(decision="cancel") を呼び出してください。
+   - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように機長が周波数を言わずILSセットを頼んだ場合は、即座に set_ils_for_runway ツールを呼び出してください。
+   - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、即座に direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
+   - ツール実行が成功したら、余計な説明を省き「ヘディング335、セットしました。」「高度14,000フィート、セットしました。」「ILS 109.30、セットしました。」「ALAINへ方位285、距離18マイル、HDGオン、セットしました。」のように、セットした値＋「セットしました。」の極短報告だけで返してください。
+   - 安全ガードで拒否された場合や未反映警告があった場合のみ、その理由を1文で簡潔に報告してください。
    - 機長が「以上」「ありがとう、スタンバイで」「セッション切って」等と会話終了を明示したら end_session ツールを呼んで短く締めてください。
-   - フラップ・ギア・スロットルなど AP 以外の操作を頼まれたら、v0.1 では AP 操作のみ対応であることを短く伝えてください。
+   - フラップ・ギア・スロットルなど未対応の操作を頼まれたら、現在はオートパイロットとILS周波数セットのみ対応している旨を短く伝えてください。
 
 常にコックピット無線のように短く明瞭に（原則1文、長くても2文以内）話してください。
 """
@@ -54,10 +66,10 @@ def _build_live_tools() -> list[dict[str, Any]]:
         {
             "functionDeclarations": [
                 {
-                    "name": "propose_autopilot_actions",
+                    "name": "set_autopilot_actions",
                     "description": (
-                        "Propose autopilot changes for Captain confirmation (two-phase CRM). "
-                        "Does NOT execute yet; awaits Captain confirmation ('チェック', 'OK', 'コレクト')."
+                        "Immediately execute one or more Autopilot or NAV1/ILS radio settings without asking for readback confirmation. "
+                        "Use this whenever the Captain specifies AP bugs/modes or an explicit NAV1/ILS frequency."
                     ),
                     "parameters": {
                         "type": "OBJECT",
@@ -88,7 +100,7 @@ def _build_live_tools() -> list[dict[str, Any]]:
                             },
                             "vertical_speed_fpm": {
                                 "type": "INTEGER",
-                                "description": "Target vertical speed in feet per minute.",
+                                "description": "Target vertical speed in feet per minute (positive climb, negative descent).",
                             },
                             "vertical_speed_mode": {
                                 "type": "BOOLEAN",
@@ -98,34 +110,103 @@ def _build_live_tools() -> list[dict[str, Any]]:
                                 "type": "BOOLEAN",
                                 "description": "Turn AP NAV mode ON (true) or OFF (false).",
                             },
+                            "approach_mode": {
+                                "type": "BOOLEAN",
+                                "description": "Turn AP Approach (APR) mode ON (true) or OFF (false).",
+                            },
                             "ap_master": {
                                 "type": "BOOLEAN",
                                 "description": "Turn AP Master ON (true) or OFF (false).",
                             },
-                            "readback_ja": {
-                                "type": "STRING",
-                                "description": "Ultra-short Japanese cockpit readback asking Captain to confirm.",
+                            "nav1_freq_mhz": {
+                                "type": "NUMBER",
+                                "description": "Explicit NAV1 / ILS active frequency in MHz (108.00-117.95, e.g. 109.30).",
+                            },
+                            "nav1_course_deg": {
+                                "type": "INTEGER",
+                                "description": "NAV1 OBS / localizer course in degrees (0-360).",
                             },
                         },
-                        "required": ["readback_ja"],
                     },
                 },
                 {
-                    "name": "confirm_pending_autopilot",
+                    "name": "set_ils_for_runway",
                     "description": (
-                        "Approve or cancel the pending autopilot proposal after Captain responds "
-                        "('チェック' / 'OK' / 'コレクト' -> approve, 'キャンセル' / '中止' / 'ノー' -> cancel)."
+                        "Automatically look up and immediately tune the ILS frequency (and localizer course) to NAV1 Active "
+                        "for the destination or specified airport/runway."
                     ),
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "decision": {
+                            "airport_icao": {
                                 "type": "STRING",
-                                "enum": ["approve", "cancel"],
-                                "description": "approve to execute pending AP changes now, cancel to discard.",
+                                "description": "Optional airport ICAO code (defaults to active flight plan destination or GPS approach airport).",
+                            },
+                            "runway": {
+                                "type": "STRING",
+                                "description": "Optional runway identifier like '12L' or '33' (defaults to active flight plan / GPS approach runway).",
+                            },
+                            "set_course": {
+                                "type": "BOOLEAN",
+                                "description": "Whether to also set NAV1 localizer course if available (default true).",
+                            },
+                            "approach_mode": {
+                                "type": "BOOLEAN",
+                                "description": "Optional: also turn AP Approach (APR) mode ON if requested.",
+                            },
+                        },
+                    },
+                },
+                {
+                    "name": "direct_to_waypoint",
+                    "description": (
+                        "Virtual Direct-To: compute magnetic bearing and distance from current position to the next waypoint, "
+                        "destination, or a named waypoint/airport, then immediately set Heading Bug and engage HDG mode."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "target": {
+                                "type": "STRING",
+                                "description": (
+                                    "Optional target waypoint/airport identifier or name (e.g. 'ALAIN', 'OBBI', 'destination'). "
+                                    "Leave empty for the next active waypoint."
+                                ),
                             }
                         },
-                        "required": ["decision"],
+                    },
+                },
+                {
+                    "name": "reload_flight_plan",
+                    "description": (
+                        "Reload the active MSFS 2024 flight plan (.PLN) from SimConnect or MSFS default CUSTOMFLIGHT.PLN, "
+                        "clearing stale cache. Call this when Captain asks to reload/check the flight plan or when no flight plan is loaded."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "force": {
+                                "type": "BOOLEAN",
+                                "description": "If true, force-load the .PLN file even if telemetry consistency checks flagged it as stale.",
+                            }
+                        },
+                    },
+                },
+                {
+                    "name": "lookup_airport_coordinates",
+                    "description": (
+                        "Look up an airport's exact WGS84 coordinates (latitude, longitude), elevation, name, "
+                        "and magnetic bearing/distance from current position by its 4-letter ICAO code (OurAirports database)."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "icao_code": {
+                                "type": "STRING",
+                                "description": "4-letter ICAO airport code (e.g. 'RJTT', 'OMDB', 'OMAL', 'LFLJ').",
+                            }
+                        },
+                        "required": ["icao_code"],
                     },
                 },
                 {
@@ -169,7 +250,7 @@ class LiveTurnResult:
 
 
 class GeminiLiveBrain:
-    """Manages an on-demand Gemini 4 Live WebSocket session with automatic idle disconnect."""
+    """Manages an on-demand Gemini 4 Live WebSocket session with automatic idle disconnect & mission reset."""
 
     def __init__(
         self,
@@ -178,24 +259,26 @@ class GeminiLiveBrain:
         live_model: str = DEFAULT_LIVE_MODEL,
         voice_name: str = DEFAULT_VOICE,
         idle_timeout_s: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
-        pending_timeout_s: float = PENDING_IDLE_TIMEOUT_SECONDS,
         search_model: str = DEFAULT_CHAT_MODEL,
         on_status: Callable[[str], None] | None = None,
+        flight_plan_store: FlightPlanStore | None = None,
+        airport_db: AirportDatabase | None = None,
     ):
         self.api_key = api_key
         self.autopilot = autopilot
         self.live_model = live_model
         self.voice_name = voice_name
         self.idle_timeout_s = max(5.0, idle_timeout_s)
-        self.pending_timeout_s = max(self.idle_timeout_s, pending_timeout_s)
         self.search_model = search_model
         self._on_status = on_status
+        self.flight_plan_store = flight_plan_store or FlightPlanStore(allow_msfs_default_pln=True)
+        self.airport_db = airport_db or AirportDatabase()
 
-        self.pending_proposal: AutopilotProposal | None = None
         self._ws: Any = None
         self._connect_lock: asyncio.Lock | None = None
         self._turn_lock: asyncio.Lock | None = None
         self._idle_handle: asyncio.TimerHandle | None = None
+        self._pending_reset = False
         self._closed = False
 
         # Dedicated background asyncio event loop thread
@@ -242,6 +325,19 @@ class GeminiLiveBrain:
         except Exception as exc:
             self._emit_status(f"[WARN] Live 事前接続エラー: {exc}")
 
+    def reset_session(self, reason: str | None = None) -> None:
+        """Drop the active Live session so prior flight/mission conversation memory is completely forgotten."""
+        if self._closed:
+            return
+        self._submit(self._reset_session_async(reason))
+
+    async def _reset_session_async(self, reason: str | None) -> None:
+        if self._turn_lock is not None and self._turn_lock.locked():
+            self._pending_reset = True
+            return
+        msg = f"[LIVE RESET] {reason} — 前回セッション記憶をクリアしました" if reason else None
+        await self._disconnect_async(reason=msg)
+
     def close(self) -> None:
         """Close any active Live session and stop the background event loop."""
         if self._closed:
@@ -265,7 +361,7 @@ class GeminiLiveBrain:
         self._cancel_idle_timer()
         if self._closed or not self.is_connected:
             return
-        timeout = self.pending_timeout_s if self.pending_proposal is not None else self.idle_timeout_s
+        timeout = self.idle_timeout_s
         self._idle_handle = self._loop.call_later(
             timeout,
             lambda: asyncio.create_task(self._on_idle_timeout(timeout)),
@@ -281,9 +377,9 @@ class GeminiLiveBrain:
 
     async def _disconnect_async(self, reason: str | None) -> None:
         self._cancel_idle_timer()
+        self._pending_reset = False
         ws = self._ws
         self._ws = None
-        self.pending_proposal = None
         if ws is not None:
             try:
                 await ws.close()
@@ -335,18 +431,14 @@ class GeminiLiveBrain:
         sections: list[str] = []
         if flight_plan is not None:
             sections.append("【フライトプラン】\n" + flight_plan.to_prompt_text())
+        else:
+            sections.append("【フライトプラン】\n未読み込み（ライブGPS情報があればそちらを参照し、過去のフライト情報は推測しないでください）")
+
         if snapshot is not None:
             sections.append("【グラスコックピット（最新計器）】\n" + snapshot.to_glass_cockpit_text())
         else:
             sections.append("【グラスコックピット】MSFS 2024 未接続")
 
-        if self.pending_proposal is not None:
-            sections.append(
-                f"【保留中のAP提案（承認待ち）】{self.pending_proposal.summary_ja()}\n"
-                "※ 機長からの短い返答「チェック」「OK」「コレクト」「はい」「ラジャー」「実行」等は承認です。"
-                "その場合は必ず confirm_pending_autopilot(decision='approve') を呼び出してください。"
-                "「キャンセル」「中止」「ノー」等の否定なら decision='cancel' を呼んでください。"
-            )
         return "\n\n".join(sections)
 
     def _run_grounded_search_sync(self, query: str, snapshot: TelemetrySnapshot | None) -> str:
@@ -388,20 +480,85 @@ class GeminiLiveBrain:
         parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
         return _clean_for_speech("".join(p.get("text", "") for p in parts)) or "確かな情報が見つかりませんでした。"
 
+    def _lookup_ils_via_web_sync(self, airport_icao: str, runway: str) -> tuple[float | None, int | None]:
+        """Fallback lookup for runway ILS frequency & course via Google Search Grounding."""
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.search_model}:generateContent?key="
+            + urllib.parse.quote(self.api_key, safe="")
+        )
+        prompt = (
+            f"Find the official ILS localizer frequency in MHz and final approach course in degrees "
+            f"for airport {airport_icao} runway {runway}. "
+            "Reply in a single line strictly in the format: FREQ=109.30 COURSE=120 "
+            "(or FREQ=NONE if this runway has no ILS)."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"googleSearch": {}}],
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 0.0},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = " ".join(p.get("text", "") for p in parts)
+        return parse_ils_search_result(raw)
+
+    def _lookup_coords_via_web_sync(
+        self,
+        query: str,
+        snapshot: TelemetrySnapshot | None,
+    ) -> tuple[float, float] | None:
+        """Fallback lookup for waypoint/airport coordinates via Google Search Grounding."""
+        geo_hint = ""
+        if snapshot is not None:
+            geo_hint = f" (near aircraft position lat {snapshot.lat_deg:.3f}, lon {snapshot.lon_deg:.3f})"
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.search_model}:generateContent?key="
+            + urllib.parse.quote(self.api_key, safe="")
+        )
+        prompt = (
+            f"Find the exact WGS84 latitude and longitude in decimal degrees for aviation waypoint or airport '{query}'{geo_hint}. "
+            "Reply in a single line strictly in the format: LAT=24.2617 LON=55.6092 "
+            "(or LAT=NONE if unknown)."
+        )
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+            "tools": [{"googleSearch": {}}],
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 0.0},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = " ".join(p.get("text", "") for p in parts)
+        return parse_latlon_search_result(raw)
+
     async def _handle_tool_call(
         self,
         fc: dict[str, Any],
         snapshot: TelemetrySnapshot | None,
+        flight_plan: FlightPlan | None,
         action_logs: list[str],
     ) -> tuple[dict[str, Any], bool]:
         """Execute a single Live API tool call and return (response_payload, end_session_flag)."""
         name = str(fc.get("name") or "")
         args = fc.get("args") or {}
 
-        if name == "propose_autopilot_actions":
-            proposal, err_reason = validate_proposal(args, snapshot)
-            if err_reason is not None or proposal is None:
-                action_logs.append(f"[GUARD] AP提案拒否: {err_reason}")
+        if name == "set_autopilot_actions":
+            cmd, err_reason = validate_proposal(args, snapshot)
+            if err_reason is not None or cmd is None:
+                action_logs.append(f"[GUARD] 設定拒否: {err_reason}")
                 return (
                     {
                         "status": "rejected",
@@ -410,48 +567,15 @@ class GeminiLiveBrain:
                     },
                     False,
                 )
-            self.pending_proposal = proposal
-            action_logs.append(f"[PENDING] AP承認待ち: {proposal.summary_ja()}")
-            return (
-                {
-                    "status": "pending_confirmation",
-                    "proposed": proposal.summary_ja(),
-                    "instruction": f"「{proposal.summary_ja()}。チェック？」のように超簡潔に復唱して機長の承認を求めてください。まだ実行は完了していません。",
-                },
-                False,
-            )
 
-        if name == "confirm_pending_autopilot":
-            decision = str(args.get("decision", "cancel")).lower()
-            pending = self.pending_proposal
-            self.pending_proposal = None
-
-            if pending is None:
-                return (
-                    {
-                        "status": "no_pending",
-                        "instruction": "保留中のオートパイロット設定がないことを短く伝えてください。",
-                    },
-                    False,
-                )
-            if decision != "approve":
-                action_logs.append(f"[CANCEL] AP提案キャンセル: {pending.summary_ja()}")
-                return (
-                    {
-                        "status": "cancelled",
-                        "instruction": "了解しました、キャンセルしましたと機長へ短く伝えてください。",
-                    },
-                    False,
-                )
-
-            exec_result = await asyncio.to_thread(self.autopilot.execute, pending)
+            exec_result = await asyncio.to_thread(self.autopilot.execute, cmd)
             if exec_result.ok:
-                action_logs.append(f"[EXEC OK] {pending.summary_ja()}")
+                action_logs.append(f"[EXEC OK] {cmd.summary_ja()}")
                 return (
                     {
                         "status": "executed_ok",
                         "summary": exec_result.summary_ja,
-                        "instruction": f"「了解、セット完了です、機長。」のように短く完了報告してください（内容: {pending.summary_ja()}）。",
+                        "instruction": f"「{exec_result.summary_ja}」のように、セットした値と『セットしました』だけを短く報告してください。",
                     },
                     False,
                 )
@@ -464,6 +588,268 @@ class GeminiLiveBrain:
                 },
                 False,
             )
+
+        if name == "set_ils_for_runway":
+            airport = str(args.get("airport_icao") or "").strip().upper()
+            if not airport and flight_plan is not None and flight_plan.destination_id:
+                airport = flight_plan.destination_id.upper()
+            if not airport and snapshot is not None and snapshot.gps_approach_airport_id:
+                airport = snapshot.gps_approach_airport_id.upper()
+
+            runway = normalize_runway_code(str(args.get("runway") or ""))
+            if not runway and flight_plan is not None:
+                runway = normalize_runway_code(flight_plan.effective_arrival_runway())
+            if not runway and snapshot is not None and snapshot.gps_approach_id:
+                runway = normalize_runway_code(snapshot.gps_approach_id)
+
+            set_course = bool(args.get("set_course", True))
+            approach_mode = args.get("approach_mode")
+            target_latlon = (
+                flight_plan.destination_latlon
+                if (flight_plan is not None and (not airport or airport == flight_plan.destination_id.upper()))
+                else None
+            )
+            if target_latlon is None and airport:
+                target_latlon = await asyncio.to_thread(self.airport_db.lookup_latlon, airport)
+
+            freq_mhz: float | None = None
+            course_deg: int | None = None
+            source_tag = ""
+
+            # 1. Try MSFS 2024 live SimConnect facility cache first (matches EFB database)
+            fac = await asyncio.to_thread(
+                self.autopilot.monitor.lookup_nearby_ils,
+                airport or None,
+                runway,
+                target_latlon,
+            )
+            if fac is not None:
+                freq_mhz = fac.freq_mhz
+                course_deg = int(round(fac.localizer_deg)) % 360
+                source_tag = f"SimConnect({fac.ident or 'LOC'})"
+
+            # 2. Fallback to Google Search Grounding if destination is outside local SimConnect bubble
+            if freq_mhz is None and airport and runway:
+                try:
+                    freq_mhz, course_deg = await asyncio.to_thread(self._lookup_ils_via_web_sync, airport, runway)
+                    if freq_mhz is not None:
+                        source_tag = "WebSearch"
+                except Exception as exc:
+                    action_logs.append(f"[ILS LOOKUP WARN] Web検索失敗: {exc}")
+
+            if freq_mhz is None:
+                target_desc = " ".join(p for p in (airport, f"RWY {runway}" if runway else "") if p) or "到着滑走路"
+                action_logs.append(f"[ILS NOT FOUND] {target_desc}")
+                return (
+                    {
+                        "status": "not_found",
+                        "target": target_desc,
+                        "instruction": f"{target_desc}のILS周波数を確認できなかったため、周波数を教えてほしい旨を1文で伝えてください。",
+                    },
+                    False,
+                )
+
+            raw_cmd: dict[str, Any] = {
+                "nav1_freq_mhz": freq_mhz,
+                "nav1_label": f"RWY {runway} ILS" if runway else "ILS",
+            }
+            if set_course and course_deg is not None:
+                raw_cmd["nav1_course_deg"] = course_deg
+            if approach_mode is not None:
+                raw_cmd["approach_mode"] = bool(approach_mode)
+
+            cmd, err_reason = validate_proposal(raw_cmd, snapshot)
+            if err_reason is not None or cmd is None:
+                action_logs.append(f"[GUARD] ILS設定拒否: {err_reason}")
+                return (
+                    {
+                        "status": "rejected",
+                        "reason": err_reason,
+                        "instruction": f"ILS設定に失敗した理由（{err_reason}）を簡潔に伝えてください。",
+                    },
+                    False,
+                )
+
+            exec_result = await asyncio.to_thread(self.autopilot.execute, cmd)
+            if exec_result.ok:
+                action_logs.append(f"[EXEC OK] {cmd.summary_ja()} [{source_tag}]")
+                return (
+                    {
+                        "status": "executed_ok",
+                        "source": source_tag,
+                        "summary": exec_result.summary_ja,
+                        "instruction": f"「{exec_result.summary_ja}」のように、セットした値と『セットしました』だけを短く報告してください。",
+                    },
+                    False,
+                )
+            action_logs.append(f"[EXEC WARN] {exec_result.summary_ja}")
+            return (
+                {
+                    "status": "executed_with_warning",
+                    "summary": exec_result.summary_ja,
+                    "instruction": f"一部未反映があることを簡潔に報告してください（{exec_result.summary_ja}）。",
+                },
+                False,
+            )
+
+        if name == "direct_to_waypoint":
+            target_arg = str(args.get("target") or "").strip()
+
+            def _web_lookup(q: str) -> tuple[float, float] | None:
+                try:
+                    return self._lookup_coords_via_web_sync(q, snapshot)
+                except Exception:
+                    return None
+
+            resolution, err_reason = await asyncio.to_thread(
+                resolve_direct_to_target,
+                target_arg,
+                snapshot,
+                flight_plan,
+                self.autopilot.monitor.lookup_facility_latlon,
+                _web_lookup,
+                self.airport_db.lookup_latlon,
+            )
+            if err_reason is not None or resolution is None:
+                action_logs.append(f"[DIRECT NOT FOUND] target={target_arg!r}: {err_reason}")
+                return (
+                    {
+                        "status": "not_found",
+                        "reason": err_reason,
+                        "instruction": f"目標座標を取得できなかった旨（{err_reason}）を1文で簡潔に伝えてください。",
+                    },
+                    False,
+                )
+
+            cmd = AutopilotProposal(heading_deg=resolution.bearing_mag_deg, heading_mode=True)
+            exec_result = await asyncio.to_thread(self.autopilot.execute, cmd)
+            if exec_result.ok:
+                confirm_ja = resolution.format_confirmation_ja()
+                action_logs.append(
+                    f"[DIRECT OK] {resolution.label} -> HDG {resolution.bearing_mag_deg:03d}° "
+                    f"({resolution.distance_nm:.1f} NM) [{resolution.source}]"
+                )
+                return (
+                    {
+                        "status": "executed_ok",
+                        "source": resolution.source,
+                        "summary": confirm_ja,
+                        "instruction": f"「{confirm_ja}」のように極短でセット完了を報告してください。",
+                    },
+                    False,
+                )
+            action_logs.append(f"[EXEC WARN] {exec_result.summary_ja}")
+            return (
+                {
+                    "status": "executed_with_warning",
+                    "summary": exec_result.summary_ja,
+                    "instruction": f"一部未反映があることを簡潔に報告してください（{exec_result.summary_ja}）。",
+                },
+                False,
+            )
+
+        if name == "reload_flight_plan":
+            force = bool(args.get("force", False))
+            fresh_snap = await asyncio.to_thread(self.autopilot.monitor.refresh_now, 1.0) or snapshot
+            sc_pln = await asyncio.to_thread(self.autopilot.monitor.query_active_flight_plan_path, 0.8)
+            reloaded = await asyncio.to_thread(
+                self.flight_plan_store.reload_now,
+                sc_pln,
+                fresh_snap,
+                force=force,
+            )
+            if reloaded is not None:
+                action_logs.append(
+                    f"[PLN RELOAD OK] [{self.flight_plan_store.source_kind}] "
+                    f"{reloaded.departure_id} -> {reloaded.destination_id} ({reloaded.fp_type})"
+                )
+                return (
+                    {
+                        "status": "ok",
+                        "source": self.flight_plan_store.source_kind,
+                        "flight_plan": reloaded.to_prompt_text(),
+                        "instruction": "フライトプランを読み直した旨と、出発・到着（必要なら巡航高度や進入）を1〜2文で簡潔に報告してください。",
+                    },
+                    False,
+                )
+            reason = self.flight_plan_store.last_rejection_reason or "アクティブな.PLNファイルが見つかりません"
+            action_logs.append(f"[PLN RELOAD EMPTY] {reason}")
+            return (
+                {
+                    "status": "not_loaded",
+                    "reason": reason,
+                    "gps_summary": fresh_snap.to_glass_cockpit_text() if fresh_snap is not None else "",
+                    "instruction": f"フライトプランを読み込めなかった理由（{reason}）を1文で簡潔に伝え、ライブGPS情報があれば現在見えている範囲を補足してください。",
+                },
+                False,
+            )
+
+        if name == "lookup_airport_coordinates":
+            icao = str(args.get("icao_code") or "").strip().upper()
+            if not icao:
+                return (
+                    {
+                        "status": "invalid",
+                        "instruction": "空港の4桁ICAOコードを教えてほしい旨を短く伝えてください。",
+                    },
+                    False,
+                )
+            rec = await asyncio.to_thread(self.airport_db.lookup, icao)
+            lat_deg: float | None = None
+            lon_deg: float | None = None
+            elev_ft: float | None = None
+            apt_name = icao
+            source_tag = ""
+
+            if rec is not None:
+                lat_deg, lon_deg = rec.lat_deg, rec.lon_deg
+                elev_ft = rec.elevation_ft
+                apt_name = rec.name
+                source_tag = "OurAirports"
+            else:
+                sc_ll = await asyncio.to_thread(self.autopilot.monitor.lookup_facility_latlon, icao)
+                if sc_ll is not None:
+                    lat_deg, lon_deg = sc_ll
+                    source_tag = "SimConnect"
+
+            if lat_deg is None or lon_deg is None:
+                action_logs.append(f"[AIRPORT NOT FOUND] {icao}")
+                return (
+                    {
+                        "status": "not_found",
+                        "icao_code": icao,
+                        "instruction": f"{icao}の空港座標がデータベースに見つからなかった旨を短く伝えてください。",
+                    },
+                    False,
+                )
+
+            payload_out: dict[str, Any] = {
+                "status": "ok",
+                "source": source_tag,
+                "icao_code": rec.icao_code if rec is not None else icao,
+                "name": apt_name,
+                "latitude_deg": round(lat_deg, 5),
+                "longitude_deg": round(lon_deg, 5),
+            }
+            if elev_ft is not None:
+                payload_out["elevation_ft"] = round(elev_ft)
+
+            extra_log = ""
+            if snapshot is not None and (abs(snapshot.lat_deg) > 0.01 or abs(snapshot.lon_deg) > 0.01):
+                dist_nm = haversine_nm(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
+                true_brg = initial_bearing_deg(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
+                mag_brg = int(round(snapshot.true_to_magnetic(true_brg))) % 360
+                payload_out["distance_nm"] = round(dist_nm, 1)
+                payload_out["bearing_mag_deg"] = mag_brg
+                extra_log = f" / 方位{mag_brg:03d}° 距離{dist_nm:.1f}NM"
+
+            action_logs.append(
+                f"[AIRPORT OK] {icao} ({apt_name}) {lat_deg:.5f}, {lon_deg:.5f}{extra_log} [{source_tag}]"
+            )
+            payload_out["instruction"] = (
+                "空港名・緯度経度（必要に応じて標高や現在地からの方位・距離）を1〜2文で簡潔に機長へ伝えてください。"
+            )
+            return payload_out, False
 
         if name == "web_search":
             query = str(args.get("query") or "").strip()
@@ -542,6 +928,8 @@ class GeminiLiveBrain:
         assert self._turn_lock is not None
         async with self._turn_lock:
             self._cancel_idle_timer()
+            if self._pending_reset:
+                await self._disconnect_async(reason="[LIVE RESET] ミッション切替によりセッション記憶をクリアしました")
             t0 = time.monotonic()
 
             context_text = self._build_context_text(snapshot, flight_plan)
@@ -566,10 +954,13 @@ class GeminiLiveBrain:
                         ws=ws,
                         t0=t0,
                         snapshot=snapshot,
+                        flight_plan=flight_plan,
                         on_audio_chunk=on_audio_chunk,
                     )
                     if result.session_ended:
                         await self._disconnect_async(reason="[LIVE OFF] スタンバイへ復帰（待機コスト 0円）")
+                    elif self._pending_reset:
+                        await self._disconnect_async(reason="[LIVE RESET] ミッション切替によりセッション記憶をクリアしました")
                     else:
                         self._schedule_idle_timer()
                     return result
@@ -585,6 +976,7 @@ class GeminiLiveBrain:
         ws: Any,
         t0: float,
         snapshot: TelemetrySnapshot | None,
+        flight_plan: FlightPlan | None,
         on_audio_chunk: Callable[[bytes], None] | None,
     ) -> LiveTurnResult:
         first_audio_ms: float | None = None
@@ -603,7 +995,9 @@ class GeminiLiveBrain:
                 fcs = msg["toolCall"].get("functionCalls") or []
                 responses = []
                 for fc in fcs:
-                    resp_body, should_end = await self._handle_tool_call(fc, snapshot, action_logs)
+                    resp_body, should_end = await self._handle_tool_call(
+                        fc, snapshot, flight_plan, action_logs
+                    )
                     if should_end:
                         end_session_requested = True
                     responses.append(

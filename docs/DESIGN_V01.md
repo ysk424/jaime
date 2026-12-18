@@ -18,46 +18,51 @@
 
 ---
 
-## 2. 3 カテゴリー・アーキテクチャ（v0.1）
+## 2. 3 カテゴリー・アーキテクチャ
 
 ```
-[Category 1: Knowledge & Flight Plan]        [Category 2: Glass Cockpit]
-  - Gemini World Knowledge / Web Search        - TelemetryMonitor (1 Hz)
-  - FlightPlanStore (MSFS 2024 .PLN XML)       - 23 SimVars (Position/Alt/IAS/AP/Flaps/Gear)
-                     \                              /
-                      v                            v
-                 +--------------------------------------+
-                 |      JaimeBrain (jaime/brain.py)     |
-                 |  - Audio-in -> Reasoning + Tools     |
-                 |  - Two-Phase CRM State Machine       |
-                 |  - TTS Voice Synthesis               |
-                 +--------------------------------------+
-                    ^                                |
-                    | PTT (PUSH/RELEASE) + Mic       | Confirmed AP Only
-                    |                                v
-        [jaime/ptt.py & audio.py]         [Category 3: AutopilotController]
-                                           - Safety Envelope Guard
-                                           - SimConnect Event Dispatch
-                                           - Readback Verification
+[Category 1: Knowledge, Flight Plan & Airport DB]    [Category 2: Glass Cockpit]
+  - Gemini World Knowledge / Web Search                - TelemetryMonitor (1 Hz, 48 SimVars)
+  - FlightPlanStore (SimConnect + CUSTOMFLIGHT.PLN)    - Position/Alt/IAS/AP/NAV1/ILS/Flaps/Gear
+  - AirportDatabase (OurAirports public-domain CSV)    - Live GPS Legs + Approach + Mission Events
+                      \                                   /
+                       v                                 v
+                  +-------------------------------------------+
+                  |  GeminiLiveBrain / JaimeBrain             |
+                  |  - Audio-in -> Reasoning + Function Tools |
+                  |  - Instant AP / ILS / Direct-To Execution |
+                  |  - reload_flight_plan / lookup_airport    |
+                  +-------------------------------------------+
+                     ^                                     |
+                     | PTT (PUSH/RELEASE) + Mic            | Validated AP / NAV1
+                     |                                     v
+         [jaime/ptt.py & audio.py]              [Category 3: AutopilotController]
+                                                  - Safety Envelope Guard
+                                                  - SimConnect Event Dispatch
+                                                  - Readback Verification
 ```
 
-### カテゴリー1：知識とフライトプラン（`jaime/flight_plan.py`, `jaime/brain.py`）
-- **手動保存不要の自動フライトプラン取得**: `SimConnect.RequestSystemState("FlightPlan")` により、MSFS 2024 がミッション／フリーフライト開始時に自動生成する内部 `.PLN`（`CUSTOMFLIGHT.PLN` 等）のパスを取得し、標準ライブラリ `xml.etree.ElementTree` で解析します（優先順位: 明示 `--pln` ＞ SimConnect 自動取得 ＞ デスクトップ `.pln` フォールバック）。出発／到着 ICAO、滑走路（`L/R/C`）、SID / STAR、ILS 等の進入・トランジション、ビジュアルパターン、巡航高度、全ウェイポイントを自動ホットリロードします。
+### カテゴリー1：知識・フライトプラン・空港データベース（`jaime/flight_plan.py`, `jaime/airports.py`, `jaime/live_brain.py`）
+- **ミッション分離＆自動フライトプラン取得**: `SimConnect.RequestSystemState("FlightPlan")` およびシステムイベント（`FlightLoaded` / `FlightPlanActivated` / `FlightPlanDeactivated`）を監視し、新しいミッション／フライトへ切り替わると前回のフライトプランキャッシュと Live/REST の会話記憶を自動リセットします。SimConnect が空を返した場合も MSFS 2024 標準の `CUSTOMFLIGHT.PLN` を探索し、現在位置・ライブ GPS との整合性チェックを通過したもののみ採用します（前回フライトの残骸を自動除外）。
+- **音声ツールによる明示的な再読込（`reload_flight_plan`）**: 「フライトプランを読み直して」と指示するとキャッシュを破棄して最新プランを再取得します（必要時は `force=true` による強制読込にも対応）。
+- **全世界の空港4桁 ICAO 座標検索（`lookup_airport_coordinates`）**: OurAirports のパブリックドメイン CSV（`airports.csv`）を初回オンデマンド取得＋ローカルディスクキャッシュし、任意の 4 桁 ICAO コード（例: `RJTT`, `OMDB`, `OMAL`, `LFLJ`）から空港名・正確な WGS84 緯度経度・標高・現在地からの磁方位＆距離を瞬時に算出します。座標が省略された `.PLN` の自動補完や、仮想 Direct-To / ILS 検索にも内部連携します。
 - 地理や真下に見える島・街などの質問には、必要に応じて `web_search` ツール経由で Google Search Grounding を実行し、現在の緯度・経度・高度・磁方位を踏まえて回答します。
 
 ### カテゴリー2：副操縦士用グラスコックピット（`jaime/telemetry.py`）
-- バックグラウンドスレッドが SimConnect 経由で 32 項目の計器・航法データ（緯度経度・海抜/対地高度・IAS/GS・VS・磁方位・ピッチ・バンク・接地状態・AP 各種モード＆目標値・フラップ・ギア・**ライブ GPS 航法：アクティブレグ・次ウェイポイント・距離 NM・DTK・ETE**）を軽量に更新し、スレッドセーフな最新スナップショットを保持します。
-- MSFS 2024 実機検証で確認した符号規約（`PLANE PITCH DEGREES`: 負＝機首上げ、`PLANE BANK DEGREES`: 負＝右バンク）を反映し、自然な日本語の姿勢表現としてコンテキスト化します。
+- バックグラウンドスレッドが SimConnect 経由で 48 項目の計器・航法データ（緯度経度・海抜/対地高度・IAS/GS・VS・磁方位/真方位・ピッチ・バンク・接地状態・AP 各種モード＆目標値・**NAV1 Active/Standby 周波数・CRS・LOC/GS 受信状態**・フラップ・ギア・**ライブ GPS 航法：アクティブレグ・次ウェイポイント座標/方位/距離 NM/DTK/ETE・GPS 進入情報**）を常時更新します。
+- MSFS 2024 実機検証で確認した符号規約（`PLANE PITCH DEGREES`: 負＝機首上げ、`PLANE BANK DEGREES`: 負＝右バンク）および実測の磁気偏差（`HDG_MAG - HDG_TRUE`）を用いて正確な日本語の姿勢・方位計算を行います。
 
-### カテゴリー3：実行できる操作（`jaime/autopilot.py` — v0.1 は AP 限定＋2段階 CRM 確認）
-誤認識による意図しない機体操作を防ぐため、**2 段階確認（Two-Phase CRM）** を必須としています：
+### カテゴリー3：実行できる操作（`jaime/autopilot.py` — 復唱なし即時実行＋安全ガード）
+実フライト（特に悪天候・進入・繁忙局面）でのタイムラグをなくすため、**安全範囲ガード付き 1 段階即時実行**を採用しています：
 
-1. **提案（Propose）**: 機長の音声指示を受け、Gemini が `propose_autopilot_actions` を呼び出す。安全範囲チェック（高度 `0〜50,000 ft`、VS `±6,000 fpm`、地上での AP Master ON 禁止等）を通過した場合のみ提案を保留（有効期限 60 秒）し、音声で復唱（リードバック）する。**この段階では SimConnect に一切書き込まない。**
-2. **承認・実行（Confirm & Execute）**: 機長が「チェック」「OK」「コレクト」等で承認すると `confirm_pending_autopilot(decision="approve")` が発火し、`AutopilotController` がターゲット値設定 → モード切替 → 0.55 秒後の再読み取り検証を行い、実機への反映結果を報告する（「キャンセル」等で即座に破棄）。
+1. **安全ガード検証**: 高度 `0〜50,000 ft`、VS `±6,000 fpm`、NAV1 周波数 `108.00〜117.95 MHz`、地上での AP Master ON 禁止などをコード側で厳格チェック。異常値のみ実行せず理由を報告。
+2. **即時実行＆再読取検証**: `AutopilotController` が SimConnect へ即時送信し、約 0.45 秒後に再読み取りして実機反映を検証（未反映時は `AP_HDG_HOLD_*` や `NAV1_STBY_SET_HZ` + `NAV1_RADIO_SWAP` の自動フォールバックを実行）。
+3. **極短完了報告**: 「ヘディング335、セットしました。」「RWY 12L ILS 109.50、コース121、セットしました。」のように設定値＋「セットしました。」だけで返答。
 
-対応イベント（v0.1）：
-- 目標値: `HEADING_BUG_SET`（数値または現在磁方位同期）、`AP_ALT_VAR_SET_ENGLISH`（数値または現在高度同期）、`AP_VS_VAR_SET_ENGLISH`
-- モード: `AP_PANEL_HEADING_ON/OFF`（未反映時 `AP_HDG_HOLD_ON/OFF` フォールバック）、`AP_ALT_HOLD_ON/OFF`、`AP_VS_ON/OFF`、`AP_NAV1_HOLD_ON/OFF`、`AUTOPILOT_ON/OFF`
+対応ツール＆イベント：
+- **`set_autopilot_actions`**: `HEADING_BUG_SET`（数値／現在方位同期）、`AP_ALT_VAR_SET_ENGLISH`（数値／現在高度同期）、`AP_VS_VAR_SET_ENGLISH`、`AP_PANEL_HEADING_ON/OFF`、`AP_ALT_HOLD_ON/OFF`、`AP_VS_ON/OFF`、`AP_NAV1_HOLD_ON/OFF`、`AP_APR_HOLD_ON/OFF`、`AUTOPILOT_ON/OFF`、`NAV1_RADIO_SET_HZ`（未反映時 `NAV1_STBY_SET_HZ` + `NAV1_RADIO_SWAP`）、`VOR1_SET`
+- **`set_ils_for_runway`**: 到着滑走路や指定滑走路の ILS 周波数・ローカライザーコースを MSFS 2024 SimConnect 施設キャッシュ（`RequestFacilitiesList` の VOR/Airport）から検索し、遠距離の場合は Web 検索で補完して即座に NAV1 アクティブ＋CRS へセット
+- **`direct_to_waypoint`（仮想 Direct-To）**: 次ウェイポイント・目的地・指定 ICAO/WP への正確な磁方位（実測磁気偏差補正）と距離（NM）を計算し、即座に HDG バグ設定＋HDG モード ON で機首を目標方向へ向ける（G1000/G3000 画面を触らず全機種・キャリアミッション安全）
 
 ---
 
@@ -73,8 +78,9 @@
 
 | パス | 役割 |
 |---|---|
-| `jaime/` | Jaime v0.1 本体パッケージ（`flight_plan.py`, `telemetry.py`, `autopilot.py`, `audio.py`, `ptt.py`, `brain.py`, `app.py`） |
-| `run_jaime.py` | Jaime v0.1 起動エントリーポイント |
+| `jaime/` | Jaime 本体パッケージ（`airports.py`, `flight_plan.py`, `telemetry.py`, `autopilot.py`, `audio.py`, `ptt.py`, `live_brain.py`, `brain.py`, `app.py`） |
+| `start.ps1` | PowerShell ワンコマンド起動ランチャー（`./start.ps1`） |
+| `run_jaime.py` | Jaime 起動エントリーポイント |
 | `vendor/simconnect-py313/` | Python 3.13 / MSFS 2024 対応 MIT SimConnect ラッパー |
 | `test_simconnect.py` | SimConnect 接続・読み書きの最小 CLI テスト |
 | `test_ptt_hid.py` | HID ボタンの PUSH / RELEASE 検出テスト |

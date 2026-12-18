@@ -23,6 +23,8 @@ _UNIT_CONVERSIONS: dict[tuple[str, str], Callable[[float], float]] = {
     ("knots", "meters per second"): lambda kt: kt * 0.514444,
     ("radians", "degrees"): lambda rad: math.degrees(rad),
     ("degrees", "radians"): lambda deg: math.radians(deg),
+    ("mhz", "hz"): lambda mhz: mhz * 1_000_000.0,
+    ("hz", "mhz"): lambda hz: hz / 1_000_000.0,
 }
 
 
@@ -51,6 +53,20 @@ class MockSimConnect:
             "BAROMETER PRESSURE": 1013.25,
             "HEADING OFFSET": 0.0,
             "NAV RADIAL:1": 45.0,
+            "NAV ACTIVE FREQUENCY:1": 110.50,
+            "NAV STANDBY FREQUENCY:1": 108.00,
+            "NAV IDENT:1": "",
+            "NAV OBS:1": 0.0,
+            "NAV HAS LOCALIZER:1": 0,
+            "NAV HAS GLIDE SLOPE:1": 0,
+            "AUTOPILOT APPROACH HOLD": 0,
+            "GPS WP PREV ID": "",
+            "GPS WP NEXT ID": "",
+            "GPS APPROACH AIRPORT ID": "",
+            "GPS APPROACH APPROACH ID": "",
+            "GPS APPROACH TRANSITION ID": "",
+            "GPS IS APPROACH LOADED": 0,
+            "GPS IS APPROACH ACTIVE": 0,
             "ADF CARD": 0.0,
             "ELECTRICAL MASTER BATTERY": 1,
             "GENERAL ENG GENERATOR ACTIVE:1": 1,
@@ -105,6 +121,7 @@ class MockSimConnect:
             "HEADING INDICATOR": (hdg_deg, "degrees"),
             "MAGNETIC COMPASS": (hdg_deg, "degrees"),
             "PLANE HEADING DEGREES MAGNETIC": (hdg_deg, "degrees"),
+            "PLANE HEADING DEGREES TRUE": (hdg_deg, "degrees"),
             "AUTOPILOT HEADING LOCK DIR": (float(self._overrides.get("AUTOPILOT HEADING LOCK DIR", hdg_deg)) % 360.0, "degrees"),
             "ATTITUDE INDICATOR PITCH DEGREES": (4.0 * math.sin(t * 0.4), "degrees"),
             "PLANE PITCH DEGREES": (4.0 * math.sin(t * 0.4), "degrees"),
@@ -223,6 +240,21 @@ class MockSimConnect:
             self._overrides["AUTOPILOT NAV1 LOCK"] = 1
         elif evt == "AP_NAV1_HOLD_OFF":
             self._overrides["AUTOPILOT NAV1 LOCK"] = 0
+        elif evt == "AP_APR_HOLD_ON":
+            self._overrides["AUTOPILOT APPROACH HOLD"] = 1
+        elif evt == "AP_APR_HOLD_OFF":
+            self._overrides["AUTOPILOT APPROACH HOLD"] = 0
+        elif evt == "NAV1_RADIO_SET_HZ":
+            self._overrides["NAV ACTIVE FREQUENCY:1"] = float(int(data)) / 1_000_000.0
+        elif evt == "NAV1_STBY_SET_HZ":
+            self._overrides["NAV STANDBY FREQUENCY:1"] = float(int(data)) / 1_000_000.0
+        elif evt == "NAV1_RADIO_SWAP":
+            act = float(self._overrides.get("NAV ACTIVE FREQUENCY:1", 110.50))
+            stby = float(self._overrides.get("NAV STANDBY FREQUENCY:1", 108.00))
+            self._overrides["NAV ACTIVE FREQUENCY:1"] = stby
+            self._overrides["NAV STANDBY FREQUENCY:1"] = act
+        elif evt == "VOR1_SET":
+            self._overrides["NAV OBS:1"] = float(int(data) % 360)
         elif evt == "AUTOPILOT_ON":
             self._overrides["AUTOPILOT MASTER"] = 1
         elif evt == "AUTOPILOT_OFF":

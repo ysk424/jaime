@@ -13,13 +13,13 @@
 
 1. **カテゴリー1：ジェイミーの知識 ＋ フライトプラン**
    - Gemini の世界知識＋必要時の Web 検索（Google Search Grounding：`「下に見える島はなにかな？」` 等に現在座標付きで回答）
-   - **PC への手動保存不要でフライトプランを自動取得**：SimConnect の `RequestSystemState("FlightPlan")` で MSFS 2024 が内部生成するアクティブな `.PLN`（`CUSTOMFLIGHT.PLN` 等）を自動検出・ホットリロード（VFR / IFR・SID / STAR・到着滑走路・ILS 進入・全ウェイポイント対応。未検出時のみデスクトップの `.pln` をフォールバック、または `--pln` で明示指定可能）
+   - **ミッションごとの自動切り分け＆フライトプラン再読込ツール**：SimConnect の `RequestSystemState("FlightPlan")`・MSFS 2024 標準 `CUSTOMFLIGHT.PLN`・システムイベント（`FlightLoaded` / `FlightPlanActivated` / `FlightPlanDeactivated`）を監視し、ミッション切替時に前回のプラン・会話記憶を自動リセット。`reload_flight_plan` ツールで音声からいつでも即再読込でき、現在位置・ライブ GPS との整合性チェックで前回残骸を自動除外します（明示指定 `--pln`、デスクトップ探索 `--desktop-pln`）。
+   - **空港4桁 ICAO 座標検索ツール（OurAirports 連携）**：`lookup_airport_coordinates` ツールにより、OurAirports 公開 CSV（ローカルキャッシュ）から任意の4桁 ICAO コード（`RJTT`, `OMDB`, `LFLJ` 等）の正確な緯度・経度・標高・現在地からの磁方位＆距離を瞬時に取得でき、仮想 Direct-To や `.PLN` 座標補完にも自動連携します。
 2. **カテゴリー2：副操縦士用グラスコックピット（リアルタイム・テレメトリー）**
-   - Python 3.13 + MIT フォーク [vendor/simconnect-py313](vendor/simconnect-py313/) により、MSFS 2024 の計器情報（位置・高度 MSL/AGL・速度・昇降率・磁方位・姿勢・AP 状態＆目標値・フラップ・ギア＋**リアルタイム GPS 航法：次ウェイポイント・残り距離 NM・推奨針路 DTK・ETE**）を常時監視
-3. **カテゴリー3：実行できる操作（v0.1 はオートパイロット操作のみ ＋ 2段階 CRM 確認）**
-   - 機長の指示（例：`「ジェイミー、現在の進行方向をヘディングモードにして、ヘディングモードをオンにして」`）に対し、ジェイミーはまず **設定内容を復唱（リードバック）して確認を求めます**（この時点では未実行）。
-   - 機長が **`「チェック」` / `「OK」` / `「コレクト」`** 等で承認すると SimConnect で実行し、再読み取り検証して完了報告します（`「キャンセル」` で破棄）。
-   - 対応 AP 操作：`HDG`（数値／現在方位同期）、`HDGモード`、`ALT`（数値／現在高度同期）、`ALTモード`、`VS`、`VSモード`、`NAVモード`、`APマスター`（安全範囲チェック・地上 AP Master 誤投入ガード付き）。
+   - Python 3.13 + MIT フォーク [vendor/simconnect-py313](vendor/simconnect-py313/) により、MSFS 2024 の計器情報（位置・高度 MSL/AGL・速度・昇降率・磁方位・姿勢・AP 状態＆目標値・**NAV1 周波数 / CRS / LOC / GS**・フラップ・ギア＋**リアルタイム GPS 航法＆進入情報**）を常時監視
+3. **カテゴリー3：実行できる操作（即実行・復唱不要：オートパイロット ＆ ILS 周波数セット）**
+   - 機長の指示を受けたら復唱の確認待ちをせず **即座に SimConnect へ送信＆再読み取り検証**し、`「ヘディング335、セットしました。」` のように設定値＋完了の一言だけで応答します（安全範囲チェック・地上 AP Master 誤投入ガード付き）。
+   - 対応操作：`HDG`（数値／現在方位同期）、`HDGモード`、`ALT`（数値／現在高度同期）、`ALTモード`、`VS`、`VSモード`、`NAVモード`、`APR（アプローチ）モード`、`APマスター`、**`NAV1 / ILS 周波数`（数値直接指定・到着滑走路からの自動取得）＆ `コース（CRS）`**、**仮想 Direct-To（次 WP・目的地・指定ポイントへの磁方位計算＋HDG モード誘導）**。
 
 ### 将来ロードマップ（v0.2+）
 - `jaime/telemetry.py` と `jaime/autopilot.py` を対話層から分離しているため、今後は **Gemini Decision 2**（ミリ秒応答の非生成型マルチモーダル判断モデル）を組み合わせた山岳空港（Courchevel 等）の自動着陸支援へ拡張できる設計です。
@@ -41,16 +41,18 @@ py -3.13 -m venv .venv
 #    SIMCONNECT_DLL_PATH 環境変数、あるいは Git 対象外の lib\SimConnect.dll に配置
 ```
 
-### 起動方法（Jaime v0.1）
+### 起動方法
 
 ```powershell
-.\.venv\Scripts\python.exe run_jaime.py
+./start.ps1
 ```
+（または `.\.venv\Scripts\python.exe run_jaime.py`）
 
 主なオプション：
 - `--mode live|rest`: 通信モード（デフォルト: `live` = **`gemini-4-live` 双方向音声ストリーミング**）
 - `--idle-timeout 25`: Live セッション無操作時の自動切断秒数（デフォルト: 25 秒、待機コスト 0 円）
-- `--pln <path>`: 特定の `.PLN` ファイルを明示指定（省略時は MSFS 2024 のアクティブ `.PLN` を SimConnect から自動取得、未検出時はデスクトップの最新 `.pln` へフォールバック）
+- `--pln <path>`: 特定の `.PLN` ファイルを明示指定（省略時は MSFS 2024 のアクティブ `.PLN` を SimConnect から自動取得＆整合性検証）
+- `--desktop-pln`: SimConnect で取得できない場合にデスクトップの最新 `.pln` をフォールバック使用
 - `--button 65`: PTT ボタン番号（デフォルト: MOZA MTQ Throttle Panel の Button 65）
 - `--mic "USB Microphone"`: マイク検索語
 - `--voice Despina`: 音声合成ボイス（デフォルト: `Despina`）
@@ -83,9 +85,9 @@ py -3.13 -m venv .venv
 
 ### 3-Category Architecture (v0.1)
 
-1. **Knowledge & Flight Plan**: Gemini world knowledge + on-demand Google Search grounding (`web_search` tool for landmarks/islands below current coordinates) + **zero-save automatic flight plan loading** via SimConnect `RequestSystemState("FlightPlan")` (reads MSFS 2024's live `CUSTOMFLIGHT.PLN` including SID/STAR/ILS approaches and waypoints, with Desktop `.pln` fallback).
-2. **Co-pilot Glass Cockpit (Telemetry)**: Continuous lightweight SimConnect polling via the vendored zero-dependency MIT package `vendor/simconnect-py313`, including live GPS navigation legs (next waypoint, distance NM, desired track, ETE).
-3. **Confirmed Autopilot Control (v0.1)**: Two-phase CRM safety workflow—Jaime reads back proposed AP settings (HDG / ALT / VS / NAV / AP Master, including syncing heading to current magnetic heading) and only executes on SimConnect after the Captain confirms (`"チェック"` / `"OK"` / `"コレクト"`), followed by read-back verification.
+1. **Knowledge, Flight Plan & Airport DB**: Gemini world knowledge + on-demand Google Search grounding (`web_search`) + **mission-isolated automatic flight plan loading** (`RequestSystemState("FlightPlan")`, default `CUSTOMFLIGHT.PLN`, and flight lifecycle events) with geographic/GPS cross-checking and on-demand `reload_flight_plan` tool + **OurAirports 4-letter ICAO coordinate lookup (`lookup_airport_coordinates`)** cached locally.
+2. **Co-pilot Glass Cockpit (Telemetry)**: Continuous lightweight SimConnect polling via the vendored zero-dependency MIT package `vendor/simconnect-py313`, covering 48 SimVars including live GPS navigation/approach state and NAV1 ILS/LOC/GS receivers.
+3. **Immediate Autopilot, ILS & Virtual Direct-To**: Single-turn immediate execution with envelope safety guards and read-back verification—covering HDG / ALT / VS / NAV / APR / AP Master, NAV1 ILS frequency & course tuning (`set_autopilot_actions` / `set_ils_for_runway`), and **Virtual Direct-To (`direct_to_waypoint`)** that computes magnetic bearing & distance and immediately steers via HDG mode.
 
 ### Quick Start
 
@@ -95,8 +97,8 @@ py -3.13 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -e ".[dev]" --no-build-isolation
 .\.venv\Scripts\python.exe tools\set_gemini_key.py
 
-# Run Jaime v0.1 (with MSFS 2024 running)
-.\.venv\Scripts\python.exe run_jaime.py
+# Run Jaime (with MSFS 2024 running)
+./start.ps1
 ```
 
 Licensed under the **MIT License** ([LICENSE](LICENSE)). `SimConnect.dll` is proprietary to Microsoft and is not distributed in this repository.

@@ -1,4 +1,4 @@
-"""Jaime v0.1 main always-on co-pilot runtime (Gemini 4 Live API default + optional REST fallback)."""
+"""Jaime main always-on co-pilot runtime (Gemini 4 Live API default + optional REST fallback)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import urllib.error
 
 import sounddevice as sd
 
+from .airports import AirportDatabase
 from .audio import (
     DEFAULT_MIC_QUERY,
     MicRecorder,
@@ -40,20 +41,49 @@ def run_jaime(args: argparse.Namespace) -> int:
     recorder = MicRecorder(mic_idx, mic_dev)
     recorder.open_stream()
 
-    pln_store = FlightPlanStore(pln_path=args.pln, auto_desktop=not args.no_auto_pln)
+    airport_db = AirportDatabase()
+    airport_db.prewarm_async()
+
+    auto_desktop = bool(args.desktop_pln) and not bool(args.no_auto_pln)
+    pln_store = FlightPlanStore(
+        pln_path=args.pln,
+        auto_desktop=auto_desktop,
+        allow_msfs_default_pln=True,
+        airport_latlon_lookup=airport_db.lookup_latlon,
+    )
+
+    use_live = args.mode == "live"
+    live_brain: GeminiLiveBrain | None = None
+    rest_brain: JaimeBrain | None = None
+    last_logged_rejection: str | None = None
+
+    def on_mission_change(reason: str) -> None:
+        nonlocal last_logged_rejection
+        last_logged_rejection = None
+        pln_store.clear()
+        if live_brain is not None:
+            live_brain.reset_session(reason)
+        if rest_brain is not None:
+            rest_brain.reset_session(reason)
+        print(
+            f"\n[{time.strftime('%H:%M:%S')}] [MISSION] 新しいミッション/フライト検知 ({reason}) "
+            "-> 前回フライトのプラン・記憶をリセットしました",
+            flush=True,
+        )
 
     monitor = TelemetryMonitor(
         poll_interval_s=args.poll_interval,
         dll_path=args.dll_path,
         use_mock=args.mock,
+        on_mission_change=on_mission_change,
     )
     monitor.start()
-    plan = pln_store.get_plan(simconnect_pln_path=monitor.get_active_flight_plan_path())
+    init_snapshot = monitor.get_snapshot()
+    plan = pln_store.get_plan(
+        simconnect_pln_path=monitor.get_active_flight_plan_path(),
+        snapshot=init_snapshot,
+    )
     autopilot = AutopilotController(monitor=monitor)
-
-    use_live = args.mode == "live"
-    live_brain: GeminiLiveBrain | None = None
-    rest_brain: JaimeBrain | None = None
 
     if use_live:
         live_brain = GeminiLiveBrain(
@@ -63,6 +93,8 @@ def run_jaime(args: argparse.Namespace) -> int:
             voice_name=args.voice,
             idle_timeout_s=args.idle_timeout,
             on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
+            flight_plan_store=pln_store,
+            airport_db=airport_db,
         )
     else:
         rest_brain = JaimeBrain(
@@ -71,23 +103,33 @@ def run_jaime(args: argparse.Namespace) -> int:
             chat_model=args.chat_model,
             tts_model=args.tts_model,
             voice_name=args.voice,
+            flight_plan_store=pln_store,
+            airport_db=airport_db,
         )
 
     ptt = HidPttListener(vid=args.vid, pid=args.pid, button=args.button)
 
     print("========================================================================")
-    print("  副操縦士 Jaime Sommers（ジェイミー） v0.1 起動")
+    print("  副操縦士 Jaime Sommers（ジェイミー） 起動")
     print("========================================================================")
     print(f"SimConnect  : {'MOCK' if args.mock else ('接続済' if monitor.connected else '待機中（MSFS起動で自動接続）')}")
     if plan is not None:
-        src_labels = {"simconnect": "SimConnect自動取得", "desktop": "デスクトップ", "explicit": "手動指定"}
+        src_labels = {
+            "simconnect": "SimConnect自動取得",
+            "msfs_default": "MSFS標準CUSTOMFLIGHT",
+            "desktop": "デスクトップ",
+            "explicit": "手動指定",
+        }
         src_lbl = src_labels.get(pln_store.source_kind, pln_store.source_kind)
         print(
             f"フライトプラン: [{src_lbl}] {plan.source_path.name} "
             f"({plan.departure_id} -> {plan.destination_id}, {plan.fp_type})"
         )
+    elif pln_store.last_rejection_reason:
+        last_logged_rejection = pln_store.last_rejection_reason
+        print(f"フライトプラン: 前回残骸を除外（{pln_store.last_rejection_reason}）→ ライブGPS情報のみ参照")
     else:
-        print("フライトプラン: 未検出（MSFS 2024 でフライト/ミッション開始すると自動取得します）")
+        print("フライトプラン: 未検出（ミッション開始時に自動取得／ライブGPS連携）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
     print(f"使用マイク  : [{mic_idx}] {mic_dev['name']} ({mic_api})")
     if use_live:
@@ -98,18 +140,14 @@ def run_jaime(args: argparse.Namespace) -> int:
         print(f"Gemini REST : {args.chat_model} + TTS {args.tts_model} (voice={args.voice})")
     print("------------------------------------------------------------------------")
     print(f"Button {args.button} を押したまま話しかけ、離すとジェイミーが応答します。")
-    print("AP操作は 1) 指示 -> 2) ジェイミー復唱 -> 3) 「チェック / OK / コレクト」で実行されます。")
+    print("AP / ILS 周波数操作は復唱なしで即セットし、「○○、セットしました。」と応答します。")
+    print("ミッション切替時は前回のフライトプランと会話記憶を自動リセットします。")
     print("終了するには Ctrl+C を押してください。")
     print("------------------------------------------------------------------------", flush=True)
 
     recording = False
     busy = False
     ptt_down_at = 0.0
-
-    def has_pending() -> bool:
-        if live_brain is not None:
-            return live_brain.pending_proposal is not None
-        return rest_brain is not None and rest_brain.pending_proposal is not None
 
     def on_push() -> None:
         nonlocal recording, ptt_down_at
@@ -122,11 +160,10 @@ def run_jaime(args: argparse.Namespace) -> int:
         if live_brain is not None:
             live_brain.prewarm()
         play_beep(1050.0, 0.035)
-        pending_tag = " [AP承認待ち]" if has_pending() else ""
-        print(f"\n[{time.strftime('%H:%M:%S')}] [PTT ON ]{pending_tag} 録音中...", flush=True)
+        print(f"\n[{time.strftime('%H:%M:%S')}] [PTT ON ] 録音中...", flush=True)
 
     def on_release() -> None:
-        nonlocal recording, busy
+        nonlocal recording, busy, last_logged_rejection
         if not recording:
             return
         recording = False
@@ -146,7 +183,13 @@ def run_jaime(args: argparse.Namespace) -> int:
         try:
             snapshot = monitor.refresh_now(timeout_s=1.0) or monitor.get_snapshot()
             sc_pln = monitor.query_active_flight_plan_path(timeout_s=0.4)
-            current_plan = pln_store.get_plan(simconnect_pln_path=sc_pln)
+            current_plan = pln_store.get_plan(simconnect_pln_path=sc_pln, snapshot=snapshot)
+            if pln_store.last_rejection_reason and pln_store.last_rejection_reason != last_logged_rejection:
+                last_logged_rejection = pln_store.last_rejection_reason
+                print(
+                    f"[{time.strftime('%H:%M:%S')}] [PLN SKIP] 前回フライトの残骸を除外: {pln_store.last_rejection_reason}",
+                    flush=True,
+                )
 
             if live_brain is not None:
                 with StreamingPcmPlayer(samplerate=24000) as player:
@@ -180,12 +223,7 @@ def run_jaime(args: argparse.Namespace) -> int:
                     print(f"[{time.strftime('%H:%M:%S')}] [SPEAK  ] 再生中 (TTS {t_tts:.2f}s)...", flush=True)
                     play_audio(audio, sr)
 
-            ready_note = (
-                "（AP承認待ち: 「チェック / OK / コレクト」または「キャンセル」）"
-                if has_pending()
-                else ""
-            )
-            print(f"[{time.strftime('%H:%M:%S')}] [READY  ] 待機中 {ready_note}", flush=True)
+            print(f"[{time.strftime('%H:%M:%S')}] [READY  ] 待機中", flush=True)
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:240]
             print(f"[NG] Gemini API エラー (HTTP {exc.code}): {body}", file=sys.stderr, flush=True)
@@ -210,7 +248,7 @@ def run_jaime(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="副操縦士 Jaime Sommers（ジェイミー）v0.1 — MSFS 2024 音声コパイロット (Gemini 4 Live)"
+        description="副操縦士 Jaime Sommers（ジェイミー） — MSFS 2024 音声コパイロット (Gemini 4 Live)"
     )
     parser.add_argument("--mode", choices=["live", "rest"], default="live", help="通信モード (デフォルト: live)")
     parser.add_argument("--live-model", default=DEFAULT_LIVE_MODEL, help=f"Live API モデル (デフォルト: {DEFAULT_LIVE_MODEL})")
@@ -220,8 +258,13 @@ def build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_IDLE_TIMEOUT_SECONDS,
         help=f"Live セッション自動切断までの無操作秒数 (デフォルト: {DEFAULT_IDLE_TIMEOUT_SECONDS:.0f})",
     )
-    parser.add_argument("--pln", type=Path, default=None, help="読み込む .PLN フライトプランのパス（省略時はデスクトップの最新 .pln を自動読込）")
-    parser.add_argument("--no-auto-pln", action="store_true", help="デスクトップの .pln 自動探索を無効化")
+    parser.add_argument("--pln", type=Path, default=None, help="読み込む .PLN フライトプランのパス（明示指定）")
+    parser.add_argument(
+        "--desktop-pln",
+        action="store_true",
+        help="SimConnect で取得できない場合にデスクトップの最新 .pln をフォールバック使用する",
+    )
+    parser.add_argument("--no-auto-pln", action="store_true", help="デスクトップの .pln 自動探索を無効化（互換オプション）")
     parser.add_argument("--dll", dest="dll_path", default=None, help="SimConnect.dll のパス（省略時は自動探索）")
     parser.add_argument("--poll-interval", type=float, default=1.0, help="SimConnect 監視間隔秒数 (デフォルト: 1.0)")
     parser.add_argument("--mic", default=DEFAULT_MIC_QUERY, help=f"マイク検索語 (デフォルト: {DEFAULT_MIC_QUERY})")
