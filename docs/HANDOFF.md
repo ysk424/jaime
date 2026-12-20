@@ -10,6 +10,7 @@
      - **ミッション分離＆自動リセット**: SimConnect のシステムイベント（`FlightLoaded` / `FlightPlanActivated` / `FlightPlanDeactivated`）および機体変更・長距離移動を検知し、ミッション切替時に前回のフライトプランキャッシュと会話記憶を自動クリア
      - **前回残骸の自動除外＋再読込ツール（`reload_flight_plan`）**: SimConnect `RequestSystemState("FlightPlan")` および MSFS 2024 標準 `CUSTOMFLIGHT.PLN` を現在位置・ライブ GPS とクロスチェックして読み込み。音声から「フライトプラン読み直して」でいつでも再取得可能
      - **全世界の空港 4 桁 ICAO 座標検索（`lookup_airport_coordinates`）**: OurAirports パブリックドメイン CSV（ローカルキャッシュ）から空港名・WGS84 緯度経度・標高・現在地からの磁方位＆距離（NM）を即取得。`.PLN` 座標補完・仮想 Direct-To・ILS 検索にも自動連携
+     - **オンデマンド画面読取＆永続テキストメモ帳（`inspect_screen` / `add_note` / `clear_notes`）**: MSFS 2024・下見・フライトプラン画面などのフルスクリーンを質問時だけ 1 枚キャプチャし Gemini Vision で読み取り。必要な項目（目的地空港名・標高・座標・ILS 番号など）だけを `jaime_memo.local.txt` へ保存して毎ターン自動添付（25 秒アイドル切断やミッション開始後も保持）。「メモをすべて消去して」でメモ帳と会話記憶を完全リセット
   2. **副操縦士用グラスコックピット**: `vendor/simconnect-py313`（MIT・Python 3.13・ゼロ依存）で 48 SimVar（計器・AP・NAV1 Active/Standby 周波数・CRS・LOC/GS・ライブ GPS 航法＆進入）を常時 1 Hz 監視
   3. **復唱なし即時実行（AP ＋ ILS ＋ 仮想 Direct-To）**:
      - `set_autopilot_actions`: HDG / ALT / VS / NAV / APR / AP マスター・NAV1/ILS 周波数・コースを安全ガード付きで即実行＆再読取検証し、「ヘディング335、セットしました。」のように設定値＋一言で完了報告
@@ -20,7 +21,7 @@
   - **無音送信ゼロ＆自動切断**: PTT 押下中のみ送信、無操作 **25 秒** で自動切断し待機コスト 0 円へ復帰
   - **短単語対策済み**: 常時リングバッファ（200 ms プリロール、開始遅延 0.7 ms）＋ 非同期ビープ ＋ 150 ms ポストロール ＋ 前後 150 ms 無音パディング
 - **テスト・品質**:
-  - `pytest -W error -v`: **19 / 19 PASS**（警告ゼロ）
+  - `pytest -W error -v`: **22 / 22 PASS**（警告ゼロ）
   - `tools/check_public_tree.py` & `--history`: 全コミット PASS（MIT 公開中）
 
 ## 今後の進め方

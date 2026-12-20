@@ -21,6 +21,8 @@ from jaime.autopilot import (
 from jaime.brain import JaimeBrain
 from jaime.flight_plan import FlightPlanStore, parse_msfs_lla, parse_pln_file
 from jaime.live_brain import GeminiLiveBrain
+from jaime.notepad import FlightNotepad
+from jaime.screen import CapturedScreen, ScreenCapturer, parse_screen_inspection_result
 from jaime.telemetry import (
     IlsFacility,
     TelemetryMonitor,
@@ -693,5 +695,203 @@ def test_reload_flight_plan_and_airport_coordinates_tools(tmp_path: Path) -> Non
     finally:
         live.close()
         monitor.stop()
+
+
+def test_notepad_persistence_manual_edit_and_clear(tmp_path: Path) -> None:
+    memo_file = tmp_path / "jaime_memo.local.txt"
+    pad = FlightNotepad(path=memo_file)
+    assert memo_file.is_file()
+    assert pad.is_empty()
+    assert pad.line_count() == 0
+    assert "空" in pad.summary_status()
+
+    # Append entries via voice tool API
+    pad.add_entry("目的地: OBBI (バーレーン国際空港) / 標高: 6 ft")
+    pad.add_entry("RWY 12L ILS: 109.50 / CRS 121")
+    assert pad.line_count() == 2
+    assert "OBBI" in pad.to_prompt_text() and "109.50" in pad.to_prompt_text()
+
+    # Manual edit in external text editor is reflected immediately
+    memo_file.write_text("手動追記: LFLJ 標高 6588 ft\n", encoding="utf-8")
+    assert pad.line_count() == 1
+    assert "LFLJ" in pad.to_prompt_text()
+
+    # Replace mode overwrites existing content
+    pad.add_entry("新ルート: RJTT -> RJFF", replace=True)
+    assert pad.line_count() == 1
+    assert "LFLJ" not in pad.read_text() and "RJFF" in pad.read_text()
+
+    # Clear removes everything
+    removed = pad.clear()
+    assert removed == 1
+    assert pad.is_empty()
+    assert memo_file.read_text(encoding="utf-8") == ""
+
+
+def test_screen_inspection_parser_and_live_notepad_workflow(tmp_path: Path) -> None:
+    ans, note = parse_screen_inspection_result(
+        "ANSWER: 目的地はバーレーン国際空港、標高6フィート、RWY 12LのILSは109.50です。\n"
+        "NOTE: 目的地: OBBI バーレーン国際 / 標高: 6ft / RWY12L ILS: 109.50 CRS 121",
+        expect_note=True,
+    )
+    assert "バーレーン" in ans
+    assert note is not None and "109.50" in note
+
+    ans_none, note_none = parse_screen_inspection_result("ANSWER: 確認できませんでした。\nNOTE: NONE", expect_note=True)
+    assert "確認できません" in ans_none and note_none is None
+
+    memo_file = tmp_path / "live_memo.local.txt"
+    pad = FlightNotepad(path=memo_file)
+    fake_capturer = ScreenCapturer(
+        monitor_index=1,
+        capture_fn=lambda idx: CapturedScreen(jpeg_bytes=b"\xff\xd8\xff\xd9", width=1920, height=1080, monitor_index=idx),
+    )
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(
+        api_key="dummy",
+        autopilot=ap,
+        idle_timeout_s=10.0,
+        notepad=pad,
+        screen_capturer=fake_capturer,
+    )
+    try:
+        # Stub Vision call so test stays offline
+        live._inspect_screen_sync = (  # type: ignore[method-assign]
+            lambda q, save_to_note=False, note_focus="", snapshot=None: (
+                "目的地はクシュヴェルLFLJ、標高6588フィートです。",
+                "目的地: LFLJ Courchevel / 標高: 6588ft / 座標: 45.3967, 6.6347" if save_to_note else None,
+                "1920x1080 monitor=1 (1KB)",
+            )
+        )
+        snap = _sample_snapshot()
+        logs: list[str] = []
+
+        # 1. Inspect fullscreen (e.g. Shitami / Flight Plan) and save selected items into text notepad
+        r1, end1 = asyncio.run(
+            live._handle_tool_call(
+                {
+                    "id": "s1",
+                    "name": "inspect_screen",
+                    "args": {
+                        "question": "フライトプラン画面から目的地空港名・標高・座標を読み取る",
+                        "save_to_note": True,
+                        "note_focus": "目的地空港名・標高・座標",
+                    },
+                },
+                snap,
+                None,
+                logs,
+            )
+        )
+        assert r1["status"] == "ok" and end1 is False
+        assert "LFLJ" in (r1["saved_note"] or "")
+        assert "6588ft" in pad.read_text()
+
+        # 2. Additional verbal note via add_note -> both appear in every turn's context block
+        r2, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "n1", "name": "add_note", "args": {"content": "ILS: 109.30 CRS 120"}},
+                snap,
+                None,
+                logs,
+            )
+        )
+        assert r2["status"] == "ok"
+        ctx = live._build_context_text(snap, None)
+        assert "LFLJ" in ctx and "109.30" in ctx
+
+        # 3. Clear all notes -> file emptied AND Live session reset scheduled to prevent stale memory mixing
+        r3, end3 = asyncio.run(
+            live._handle_tool_call({"id": "c_clear", "name": "clear_notes", "args": {}}, snap, None, logs)
+        )
+        assert r3["status"] == "ok" and r3["removed_lines"] == 2 and end3 is False
+        assert pad.is_empty()
+        assert live._pending_reset is True
+        ctx_after = live._build_context_text(snap, None)
+        assert "LFLJ" not in ctx_after and "現在メモはありません" in ctx_after
+    finally:
+        live.close()
+        monitor.stop()
+
+
+def test_rest_brain_screen_and_notepad_workflow(tmp_path: Path) -> None:
+    memo_file = tmp_path / "rest_memo.local.txt"
+    pad = FlightNotepad(path=memo_file)
+    fake_capturer = ScreenCapturer(
+        monitor_index=1,
+        capture_fn=lambda idx: CapturedScreen(jpeg_bytes=b"\xff\xd8\xff\xd9", width=1920, height=1080, monitor_index=idx),
+    )
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    try:
+        ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+        brain = JaimeBrain(api_key="dummy", autopilot=ap, notepad=pad, screen_capturer=fake_capturer)
+        snap = _sample_snapshot()
+
+        brain._inspect_screen = (  # type: ignore[method-assign]
+            lambda q, save_to_note=False, note_focus="", snapshot=None: (
+                "目的地は羽田空港RJTT、標高35フィート、RWY 34LのILSは111.70です。",
+                "目的地: RJTT 羽田空港 / 標高: 35ft / RWY34L ILS: 111.70" if save_to_note else None,
+                "1920x1080 monitor=1 (1KB)",
+            )
+        )
+        responses = [
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "name": "inspect_screen",
+                                        "args": {
+                                            "question": "フライトプランを見て目的地・高度・ILSをメモして",
+                                            "save_to_note": True,
+                                            "note_focus": "目的地・標高・ILS",
+                                        },
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "functionCall": {
+                                        "name": "clear_notes",
+                                        "args": {},
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                ]
+            },
+        ]
+        brain._post_gemini = lambda _model, _payload: responses.pop(0)  # type: ignore[method-assign]
+
+        t1 = brain.handle_user_parts([{"text": "フライトプランを見てメモして"}], snap, None)
+        assert t1.action_log is not None and "[SCREEN+MEMO]" in t1.action_log
+        assert "111.70" in pad.read_text()
+        assert "111.70" in brain._build_context_block(snap, None)
+        assert len(brain.history) > 0
+
+        t2 = brain.handle_user_parts([{"text": "メモをすべて消去して"}], snap, None)
+        assert t2.action_log is not None and "[MEMO CLEAR]" in t2.action_log
+        assert "消去しました" in t2.reply_text
+        assert pad.is_empty()
+        assert len(brain.history) == 0
+    finally:
+        monitor.stop()
+
 
 

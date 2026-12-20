@@ -24,7 +24,9 @@ from .autopilot import AutopilotController
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_TTS_MODEL, DEFAULT_VOICE, JaimeBrain, load_gemini_api_key
 from .flight_plan import FlightPlanStore
 from .live_brain import DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_LIVE_MODEL, GeminiLiveBrain
+from .notepad import FlightNotepad
 from .ptt import DEFAULT_BUTTON, DEFAULT_PID, DEFAULT_VID, HidPttListener
+from .screen import ScreenCapturer
 from .telemetry import TelemetryMonitor
 
 MIN_HOLD_SECONDS = 0.12
@@ -43,6 +45,9 @@ def run_jaime(args: argparse.Namespace) -> int:
 
     airport_db = AirportDatabase()
     airport_db.prewarm_async()
+
+    notepad = FlightNotepad(path=args.memo)
+    screen_capturer = ScreenCapturer(monitor_index=args.monitor)
 
     auto_desktop = bool(args.desktop_pln) and not bool(args.no_auto_pln)
     pln_store = FlightPlanStore(
@@ -65,9 +70,10 @@ def run_jaime(args: argparse.Namespace) -> int:
             live_brain.reset_session(reason)
         if rest_brain is not None:
             rest_brain.reset_session(reason)
+        memo_note = f"（メモ帳 {notepad.line_count()}行は保持）" if not notepad.is_empty() else ""
         print(
             f"\n[{time.strftime('%H:%M:%S')}] [MISSION] 新しいミッション/フライト検知 ({reason}) "
-            "-> 前回フライトのプラン・記憶をリセットしました",
+            f"-> 前回フライトのプラン・会話記憶をリセットしました{memo_note}",
             flush=True,
         )
 
@@ -95,6 +101,8 @@ def run_jaime(args: argparse.Namespace) -> int:
             on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
             flight_plan_store=pln_store,
             airport_db=airport_db,
+            notepad=notepad,
+            screen_capturer=screen_capturer,
         )
     else:
         rest_brain = JaimeBrain(
@@ -105,6 +113,8 @@ def run_jaime(args: argparse.Namespace) -> int:
             voice_name=args.voice,
             flight_plan_store=pln_store,
             airport_db=airport_db,
+            notepad=notepad,
+            screen_capturer=screen_capturer,
         )
 
     ptt = HidPttListener(vid=args.vid, pid=args.pid, button=args.button)
@@ -130,6 +140,9 @@ def run_jaime(args: argparse.Namespace) -> int:
         print(f"フライトプラン: 前回残骸を除外（{pln_store.last_rejection_reason}）→ ライブGPS情報のみ参照")
     else:
         print("フライトプラン: 未検出（ミッション開始時に自動取得／ライブGPS連携）")
+    print(f"メモ帳      : {notepad.summary_status()}  ({notepad.path})")
+    mon_label = "全モニター" if args.monitor == 0 else f"モニター {args.monitor}"
+    print(f"画面読取    : {mon_label}（オンデマンド取得・待機コスト 0円）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
     print(f"使用マイク  : [{mic_idx}] {mic_dev['name']} ({mic_api})")
     if use_live:
@@ -141,7 +154,8 @@ def run_jaime(args: argparse.Namespace) -> int:
     print("------------------------------------------------------------------------")
     print(f"Button {args.button} を押したまま話しかけ、離すとジェイミーが応答します。")
     print("AP / ILS 周波数操作は復唱なしで即セットし、「○○、セットしました。」と応答します。")
-    print("ミッション切替時は前回のフライトプランと会話記憶を自動リセットします。")
+    print("画面読取＆メモ帳：「画面を見て〇〇をメモして」で保存、「メモをすべて消去して」で完全消去します。")
+    print("ミッション切替時は前回のフライトプランと会話記憶を自動リセットします（テキストメモ帳は保持）。")
     print("終了するには Ctrl+C を押してください。")
     print("------------------------------------------------------------------------", flush=True)
 
@@ -259,6 +273,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Live セッション自動切断までの無操作秒数 (デフォルト: {DEFAULT_IDLE_TIMEOUT_SECONDS:.0f})",
     )
     parser.add_argument("--pln", type=Path, default=None, help="読み込む .PLN フライトプランのパス（明示指定）")
+    parser.add_argument(
+        "--memo",
+        type=Path,
+        default=None,
+        help="テキストメモ帳ファイルのパス（デフォルト: リポジトリ直下の jaime_memo.local.txt）",
+    )
+    parser.add_argument(
+        "--monitor",
+        type=int,
+        default=1,
+        help="画面読み取り対象のモニター番号（1=メイン画面, 0=全モニター結合 / デフォルト: 1）",
+    )
     parser.add_argument(
         "--desktop-pln",
         action="store_true",

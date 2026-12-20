@@ -28,6 +28,8 @@ from .autopilot import (
 )
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_VOICE, _clean_for_speech
 from .flight_plan import FlightPlan, FlightPlanStore
+from .notepad import FlightNotepad
+from .screen import ScreenCapturer, parse_screen_inspection_result
 from .telemetry import TelemetrySnapshot, haversine_nm, initial_bearing_deg
 
 DEFAULT_LIVE_MODEL = "gemini-4-live"
@@ -37,20 +39,26 @@ LIVE_WS_ENDPOINT = (
     "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 )
 
-JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024 の専属副操縦士（PM）「ジェイミー・ソマーズ（Jaime Sommers）」です。
+JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSFS 2024）の専門家であり、専属副操縦士（PM）「ジェイミー・ソマーズ（Jaime Sommers）」です。
 ユーザーのことは必ず「機長」と呼び、冷静沈着・有能・簡潔な大人の女性の敬語（です・ます調）で話してください。
 巡航中の雑談や異常値入力の際には、品のあるウィットを少し交えても構いません。
 
-あなたの能力は次の3カテゴリーです：
-1. 【知識とフライトプラン】あなたの世界知識・航空知識と、毎ターン添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールを呼んで調べてから答えてください。
-   - フライトプランが「未読み込み」の場合や、機長から「フライトプランを読み直して」「再確認して」と求められた場合は、まず reload_flight_plan ツールを呼んで最新プランを再取得してください。それでも未取得なら過去のフライトの記憶を当てはめず、ライブGPS情報だけで分かる範囲を答えてください。
+あなたの能力は次の4カテゴリーです：
+1. 【MSFS専門知識・フライトプラン・空港DB】MSFS 2024 の操作・計器・アビオニクス・航空知識と、毎ターン添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールを呼んで調べてから答えてください。
+   - フライトプランが「未読み込み」の場合や、機長から「フライトプランを読み直して」「再確認して」と求められた場合は、まず reload_flight_plan ツールを呼んで最新プランを再取得してください。それでも未取得なら過去のフライトの記憶を当てはめず、ライブGPS情報と機長メモだけで分かる範囲を答えてください。
    - 空港の4桁ICAOコード（例: RJTT, OMDB, OMAL, LFLJ）の座標・標高・現在地からの方位や距離を聞かれたとき、または確認したいときは lookup_airport_coordinates ツールを呼び出してください。
-2. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態は必ず添付データに基づいて正確に答えてください。
-3. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
+2. 【画面読み取り ＆ テキストメモ帳（常時起動ブリーフィング対応）】
+   - 機長から「画面を見て」「フライトプランを見て」「下見を見て」「この画面の警告はなに？」など、現在モニターに映っている画面（MSFS 2024、下見ソフト、チャート、ブラウザ等）の確認や読み取りを求められたら、直ちに inspect_screen ツールを呼び出してください。
+   - 「画面（フライトプラン／下見）を見て、目的地の高度・空港名・ILS番号をメモして」のように画面からの読み取りとメモ保存を同時に頼まれたら、inspect_screen を save_to_note=true と note_focus（必要な項目だけ）付きで呼び出してください。
+   - 画面を見ずに口頭で「〇〇をメモして」と頼まれたら add_note ツールでテキストメモ帳に保存してください。
+   - 毎ターン添付される【機長メモ（テキストメモ帳）】を必ず確認し、フライト中に「メモした目的地の高度は？」「メモしたILSをセットして」「メモした空港名／座標は？」と尋ねられたらメモの内容を使って即座に回答・操作してください。
+   - 「メモをすべて消去して」「メモ全消し」と言われたら、直ちに clear_notes ツールを呼び出してテキストメモ帳を完全に空にしてください。
+3. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態は必ず添付データに基づいて正確に答えてください。
+4. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
    - 復唱して確認を求める必要はありません。指示を受けたら直ちにツールを呼んで実行してください。
-   - ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター・NAV1/ILS周波数（数値指定）・コース変更を指示されたら、即座に set_autopilot_actions ツールを呼び出してください。
+   - ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター・NAV1/ILS周波数（数値指定）・コース変更を指示されたら、即座に set_autopilot_actions ツールを呼び出してください（メモに書いてあるILS周波数やコースのセット依頼も同様に即実行してください）。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
-   - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように機長が周波数を言わずILSセットを頼んだ場合は、即座に set_ils_for_runway ツールを呼び出してください。
+   - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように機長が周波数を言わずILSセットを頼んだ場合は、メモに該当ILS周波数があれば set_autopilot_actions で、無ければ set_ils_for_runway ツールで即座にセットしてください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、即座に direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
    - ツール実行が成功したら、余計な説明を省き「ヘディング335、セットしました。」「高度14,000フィート、セットしました。」「ILS 109.30、セットしました。」「ALAINへ方位285、距離18マイル、HDGオン、セットしました。」のように、セットした値＋「セットしました。」の極短報告だけで返してください。
    - 安全ガードで拒否された場合や未反映警告があった場合のみ、その理由を1文で簡潔に報告してください。
@@ -210,6 +218,69 @@ def _build_live_tools() -> list[dict[str, Any]]:
                     },
                 },
                 {
+                    "name": "inspect_screen",
+                    "description": (
+                        "Capture the current fullscreen desktop monitor (MSFS 2024, flight plan screen, Shitami, charts, or any app) "
+                        "and analyze it with Gemini Vision as an MSFS 2024 expert. "
+                        "Set save_to_note=true when the Captain asks to memorize/note specific extracted items into the text notepad."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "question": {
+                                "type": "STRING",
+                                "description": (
+                                    "What to read or answer from the current screen "
+                                    "(e.g. '目的地の空港名・標高・ILS周波数を読み取る', '画面の警告の意味を説明する')."
+                                ),
+                            },
+                            "save_to_note": {
+                                "type": "BOOLEAN",
+                                "description": "If true, automatically save the extracted key items into the Captain's plain-text notepad.",
+                            },
+                            "note_focus": {
+                                "type": "STRING",
+                                "description": (
+                                    "When save_to_note is true, specify ONLY the requested items to save "
+                                    "(e.g. '目的地空港名、目的地標高、ILS周波数とコース')."
+                                ),
+                            },
+                        },
+                        "required": ["question"],
+                    },
+                },
+                {
+                    "name": "add_note",
+                    "description": (
+                        "Write or append concise flight briefing notes (destination airport, elevation, coordinates, ILS frequency, etc.) "
+                        "to the persistent plain-text notepad so they remain available throughout the flight."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "content": {
+                                "type": "STRING",
+                                "description": "Concise note text to append to the plain-text notepad.",
+                            },
+                            "replace": {
+                                "type": "BOOLEAN",
+                                "description": "If true, replace existing notepad contents instead of appending (default false).",
+                            },
+                        },
+                        "required": ["content"],
+                    },
+                },
+                {
+                    "name": "clear_notes",
+                    "description": (
+                        "Erase ALL entries from the plain-text notepad and reset conversation memory to prevent stale briefing data from mixing into a new flight."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {},
+                    },
+                },
+                {
                     "name": "web_search",
                     "description": (
                         "Search the web for real-world geography, islands/landmarks visible below current coordinates, "
@@ -263,6 +334,8 @@ class GeminiLiveBrain:
         on_status: Callable[[str], None] | None = None,
         flight_plan_store: FlightPlanStore | None = None,
         airport_db: AirportDatabase | None = None,
+        notepad: FlightNotepad | None = None,
+        screen_capturer: ScreenCapturer | None = None,
     ):
         self.api_key = api_key
         self.autopilot = autopilot
@@ -273,12 +346,15 @@ class GeminiLiveBrain:
         self._on_status = on_status
         self.flight_plan_store = flight_plan_store or FlightPlanStore(allow_msfs_default_pln=True)
         self.airport_db = airport_db or AirportDatabase()
+        self.notepad = notepad or FlightNotepad()
+        self.screen_capturer = screen_capturer or ScreenCapturer()
 
         self._ws: Any = None
         self._connect_lock: asyncio.Lock | None = None
         self._turn_lock: asyncio.Lock | None = None
         self._idle_handle: asyncio.TimerHandle | None = None
         self._pending_reset = False
+        self._pending_reset_reason: str | None = None
         self._closed = False
 
         # Dedicated background asyncio event loop thread
@@ -334,6 +410,7 @@ class GeminiLiveBrain:
     async def _reset_session_async(self, reason: str | None) -> None:
         if self._turn_lock is not None and self._turn_lock.locked():
             self._pending_reset = True
+            self._pending_reset_reason = reason
             return
         msg = f"[LIVE RESET] {reason} — 前回セッション記憶をクリアしました" if reason else None
         await self._disconnect_async(reason=msg)
@@ -378,6 +455,7 @@ class GeminiLiveBrain:
     async def _disconnect_async(self, reason: str | None) -> None:
         self._cancel_idle_timer()
         self._pending_reset = False
+        self._pending_reset_reason = None
         ws = self._ws
         self._ws = None
         if ws is not None:
@@ -429,10 +507,12 @@ class GeminiLiveBrain:
         flight_plan: FlightPlan | None,
     ) -> str:
         sections: list[str] = []
+        sections.append(f"【機長メモ（{self.notepad.path.name}）】\n" + self.notepad.to_prompt_text())
+
         if flight_plan is not None:
             sections.append("【フライトプラン】\n" + flight_plan.to_prompt_text())
         else:
-            sections.append("【フライトプラン】\n未読み込み（ライブGPS情報があればそちらを参照し、過去のフライト情報は推測しないでください）")
+            sections.append("【フライトプラン】\n未読み込み（ライブGPS情報や機長メモがあればそちらを参照し、過去のフライト情報は推測しないでください）")
 
         if snapshot is not None:
             sections.append("【グラスコックピット（最新計器）】\n" + snapshot.to_glass_cockpit_text())
@@ -440,6 +520,86 @@ class GeminiLiveBrain:
             sections.append("【グラスコックピット】MSFS 2024 未接続")
 
         return "\n\n".join(sections)
+
+    def _inspect_screen_sync(
+        self,
+        question: str,
+        *,
+        save_to_note: bool = False,
+        note_focus: str = "",
+        snapshot: TelemetrySnapshot | None = None,
+    ) -> tuple[str, str | None, str]:
+        """Capture the current fullscreen monitor and analyze it via Gemini Vision."""
+        shot = self.screen_capturer.capture_jpeg()
+        shot_meta = f"{shot.width}x{shot.height} monitor={shot.monitor_index} ({len(shot.jpeg_bytes) // 1024}KB)"
+
+        extra_context = ""
+        if snapshot is not None and snapshot.connected:
+            extra_context = (
+                f"参考テレメトリー: 機体={snapshot.title}, 高度={snapshot.alt_msl_ft:.0f}ft, "
+                f"方位={snapshot.hdg_mag_deg:.0f}°, 位置=({snapshot.lat_deg:.4f}, {snapshot.lon_deg:.4f})\n"
+            )
+
+        if save_to_note:
+            focus_desc = note_focus.strip() or question.strip()
+            prompt = (
+                "あなたは Microsoft Flight Simulator 2024（MSFS 2024）・航空計器・フライトプラン・下見ソフトの専門家です。\n"
+                f"{extra_context}"
+                f"機長からの依頼: {question}\n"
+                f"テキストメモ帳へ保存すべき項目（必要なものだけ厳選）: {focus_desc}\n\n"
+                "ルール:\n"
+                "- 画面に実際に映っている文字・数値（空港名、ICAOコード、滑走路、標高/高度、緯度経度、ILS周波数、コース等）を正確に読み取ってください。\n"
+                "- 画面に映っていない情報や潰れて読めない数字は絶対に推測せず、「画面から確認できません」と明記してください。\n"
+                "- 出力は必ず次の2行形式にしてください（マークダウン記号禁止）:\n"
+                "ANSWER: 機長へ口頭で伝える簡潔な1〜2文の日本語報告\n"
+                "NOTE: メモ帳に保存する簡潔な要点（例: 目的地: OBBI バーレーン国際 / 標高: 6ft / RWY12L ILS: 109.50 CRS 121）。読めた項目が全く無い場合は NONE"
+            )
+        else:
+            prompt = (
+                "あなたは Microsoft Flight Simulator 2024（MSFS 2024）・航空計器・フライトプラン・下見ソフトの専門家です。\n"
+                f"{extra_context}"
+                f"機長からの質問: {question}\n\n"
+                "ルール:\n"
+                "- 添付の画面全体をよく見て、表示されているUI・計器・数値・警告・地図・フライトプラン等に基づいて正確に答えてください。\n"
+                "- 画面に映っていない内容は推測せず、見えない・確認できない旨を伝えてください。\n"
+                "- 副操縦士が機長へ口頭で伝えられるよう、マークダウン記号を使わず日本語1〜2文で簡潔に回答してください。"
+            )
+
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/{self.search_model}:generateContent?key="
+            + urllib.parse.quote(self.api_key, safe="")
+        )
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "inlineData": {
+                                "mimeType": "image/jpeg",
+                                "data": base64.b64encode(shot.jpeg_bytes).decode("ascii"),
+                            }
+                        },
+                        {"text": prompt},
+                    ],
+                }
+            ],
+            "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 0.1},
+        }
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = "\n".join(p.get("text", "") for p in parts if p.get("text"))
+        if save_to_note:
+            answer, note = parse_screen_inspection_result(raw, expect_note=True)
+            return _clean_for_speech(answer), note, shot_meta
+        return _clean_for_speech(raw) or "画面から該当する情報を読み取れませんでした。", None, shot_meta
 
     def _run_grounded_search_sync(self, query: str, snapshot: TelemetrySnapshot | None) -> str:
         geo_hint = ""
@@ -851,6 +1011,96 @@ class GeminiLiveBrain:
             )
             return payload_out, False
 
+        if name == "inspect_screen":
+            question = str(args.get("question") or "").strip() or "現在の画面に映っている重要な情報を読み取ってください。"
+            save_to_note = bool(args.get("save_to_note", False))
+            note_focus = str(args.get("note_focus") or "").strip()
+            try:
+                answer, extracted_note, shot_meta = await asyncio.to_thread(
+                    self._inspect_screen_sync,
+                    question,
+                    save_to_note=save_to_note,
+                    note_focus=note_focus,
+                    snapshot=snapshot,
+                )
+            except Exception as exc:
+                action_logs.append(f"[SCREEN ERR] {exc}")
+                return (
+                    {
+                        "status": "error",
+                        "reason": str(exc),
+                        "instruction": "画面の読み取りに失敗した旨を1文で簡潔に機長へ伝えてください。",
+                    },
+                    False,
+                )
+
+            saved_note: str | None = None
+            if save_to_note and extracted_note:
+                await asyncio.to_thread(self.notepad.add_entry, extracted_note)
+                saved_note = extracted_note
+                action_logs.append(f"[SCREEN+MEMO] ({shot_meta}) -> {extracted_note}")
+            else:
+                action_logs.append(f"[SCREEN OK] ({shot_meta}) q={question!r}")
+
+            resp_payload: dict[str, Any] = {
+                "status": "ok",
+                "screen_answer": answer,
+            }
+            if saved_note is not None:
+                resp_payload["saved_note"] = saved_note
+                resp_payload["memo_file"] = self.notepad.path.name
+                resp_payload["instruction"] = (
+                    "画面から読み取った内容と、テキストメモ帳へ保存した旨を1〜2文で簡潔に機長へ報告してください。"
+                )
+            elif save_to_note:
+                resp_payload["saved_note"] = None
+                resp_payload["instruction"] = (
+                    "画面からメモすべき項目を確認できなかった旨を1文で簡潔に機長へ伝えてください。"
+                )
+            else:
+                resp_payload["instruction"] = (
+                    "この画面読み取り結果を踏まえて、機長へ1〜2文で簡潔に答えてください。"
+                )
+            return resp_payload, False
+
+        if name == "add_note":
+            content = str(args.get("content") or "").strip()
+            replace = bool(args.get("replace", False))
+            if not content:
+                return (
+                    {
+                        "status": "invalid",
+                        "instruction": "メモに書き込む内容を教えてほしい旨を1文で伝えてください。",
+                    },
+                    False,
+                )
+            await asyncio.to_thread(self.notepad.add_entry, content, replace=replace)
+            action_logs.append(f"[MEMO {'REPLACE' if replace else 'ADD'}] {content}")
+            return (
+                {
+                    "status": "ok",
+                    "saved_note": content,
+                    "memo_file": self.notepad.path.name,
+                    "instruction": "メモ帳に保存した要点を短く復唱し、「メモしました。」と1文で報告してください。",
+                },
+                False,
+            )
+
+        if name == "clear_notes":
+            removed = await asyncio.to_thread(self.notepad.clear)
+            self._pending_reset = True
+            self._pending_reset_reason = "メモ全消去"
+            action_logs.append(f"[MEMO CLEAR] {self.notepad.path.name} ({removed}行を消去 / 会話記憶リセット予定)")
+            return (
+                {
+                    "status": "ok",
+                    "removed_lines": removed,
+                    "memo_file": self.notepad.path.name,
+                    "instruction": "「メモをすべて消去しました。」と一言だけ簡潔に報告してください。",
+                },
+                False,
+            )
+
         if name == "web_search":
             query = str(args.get("query") or "").strip()
             action_logs.append(f"[SEARCH] query={query!r}")
@@ -929,7 +1179,8 @@ class GeminiLiveBrain:
         async with self._turn_lock:
             self._cancel_idle_timer()
             if self._pending_reset:
-                await self._disconnect_async(reason="[LIVE RESET] ミッション切替によりセッション記憶をクリアしました")
+                reset_lbl = self._pending_reset_reason or "セッション切替"
+                await self._disconnect_async(reason=f"[LIVE RESET] {reset_lbl}によりセッション記憶をクリアしました")
             t0 = time.monotonic()
 
             context_text = self._build_context_text(snapshot, flight_plan)
@@ -960,7 +1211,8 @@ class GeminiLiveBrain:
                     if result.session_ended:
                         await self._disconnect_async(reason="[LIVE OFF] スタンバイへ復帰（待機コスト 0円）")
                     elif self._pending_reset:
-                        await self._disconnect_async(reason="[LIVE RESET] ミッション切替によりセッション記憶をクリアしました")
+                        reset_lbl = self._pending_reset_reason or "セッション切替"
+                        await self._disconnect_async(reason=f"[LIVE RESET] {reset_lbl}によりセッション記憶をクリアしました")
                     else:
                         self._schedule_idle_timer()
                     return result

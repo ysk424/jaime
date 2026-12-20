@@ -15,22 +15,25 @@
 | PTT 入力 | Windows 標準 HID API（`hid.dll` + `OVERLAPPED` 共有読み取り） | JoyToKey 等の常駐ツールを不要にし、32 ボタン上限（`winmm.dll`）を超えて 128 ボタン級スロットルに非競合対応 |
 | 音声入出力 | `sounddevice` の `RawInputStream` / `RawOutputStream`（WASAPI 共有モード）＋ 200 ms プリロール常時リングバッファ・150 ms ポストロール・前後 150 ms 無音パディング・非同期ビープ | MSFS 2024 / VR オーディオ（Virtual Desktop 等）と非競合で同時再生しつつ、「チェック」「OK」等の短い 1 単語でも頭切れ・語尾切れを完全に防ぐため（PTT 開始遅延 0.7 ms） |
 | AI 推論・音声 | **Gemini 4 Live API（`gemini-4-live` / WebSocket 双方向音声ストリーミング）** ＋ オンデマンド自動接続＆無操作 25 秒自動切断（REST フォールバック併用） | VR 飛行中のローカル GPU / VRAM 消費をゼロに保ちつつ、初声まで約 **0.5〜0.9 秒**の高速応答と待機中コスト 0 円を両立するため |
+| 画面読取・メモ帳 | `mss` + `Pillow` オンデマンド JPEG キャプチャ（最大 1920×1080）＋ UTF-8 プレーンテキストメモ帳（`jaime_memo.local.txt`） | 待機コスト 0 円を維持しつつ MSFS 2024 や事前準備ツール（下見・チャート等）の画面を高精細に読み取り、必要な要点だけを永続メモ化してフライト中に活用するため |
 
 ---
 
 ## 2. 3 カテゴリー・アーキテクチャ
 
 ```
-[Category 1: Knowledge, Flight Plan & Airport DB]    [Category 2: Glass Cockpit]
-  - Gemini World Knowledge / Web Search                - TelemetryMonitor (1 Hz, 48 SimVars)
-  - FlightPlanStore (SimConnect + CUSTOMFLIGHT.PLN)    - Position/Alt/IAS/AP/NAV1/ILS/Flaps/Gear
-  - AirportDatabase (OurAirports public-domain CSV)    - Live GPS Legs + Approach + Mission Events
+[Category 1: Knowledge, Screen Vision & Notepad]     [Category 2: Glass Cockpit]
+  - Gemini MSFS Expertise / Web Search                 - TelemetryMonitor (1 Hz, 48 SimVars)
+  - ScreenCapturer (On-demand Fullscreen Vision)       - Position/Alt/IAS/AP/NAV1/ILS/Flaps/Gear
+  - FlightNotepad (jaime_memo.local.txt)               - Live GPS Legs + Approach + Mission Events
+  - FlightPlanStore + AirportDatabase (OurAirports)
                       \                                   /
                        v                                 v
                   +-------------------------------------------+
                   |  GeminiLiveBrain / JaimeBrain             |
                   |  - Audio-in -> Reasoning + Function Tools |
                   |  - Instant AP / ILS / Direct-To Execution |
+                  |  - inspect_screen / add_note / clear_notes|
                   |  - reload_flight_plan / lookup_airport    |
                   +-------------------------------------------+
                      ^                                     |
@@ -42,7 +45,9 @@
                                                   - Readback Verification
 ```
 
-### カテゴリー1：知識・フライトプラン・空港データベース（`jaime/flight_plan.py`, `jaime/airports.py`, `jaime/live_brain.py`）
+### カテゴリー1：MSFS 専門知識・画面読取・テキストメモ帳・フライトプラン・空港 DB（`jaime/screen.py`, `jaime/notepad.py`, `jaime/flight_plan.py`, `jaime/airports.py`, `jaime/live_brain.py`）
+- **オンデマンド画面読取（`inspect_screen`）**: 機長から画面確認を依頼された瞬間だけモニター画面（MSFS 2024、下見ソフト、フライトプラン、チャート等）を 1 枚 JPEG キャプチャし、Gemini Vision で高精細に解析します。常時動画送信を行わないため待機コストは 0 円のまま維持されます。
+- **永続テキストメモ帳（`add_note` / `clear_notes` / `jaime_memo.local.txt`）**: 画面から読み取った必要な項目（目的地空港名・標高・座標・ILS 周波数等）や口頭メモを UTF-8 プレーンテキストファイルへ保存し、毎ターンのコンテキストへ自動添付します（Windows メモ帳での手動編集も即反映）。25 秒の Live アイドル切断やミッション切替後もメモは保持され、機長が「メモをすべて消去して」と指示したときだけメモ帳と会話記憶を同時に完全リセットします。
 - **ミッション分離＆自動フライトプラン取得**: `SimConnect.RequestSystemState("FlightPlan")` およびシステムイベント（`FlightLoaded` / `FlightPlanActivated` / `FlightPlanDeactivated`）を監視し、新しいミッション／フライトへ切り替わると前回のフライトプランキャッシュと Live/REST の会話記憶を自動リセットします。SimConnect が空を返した場合も MSFS 2024 標準の `CUSTOMFLIGHT.PLN` を探索し、現在位置・ライブ GPS との整合性チェックを通過したもののみ採用します（前回フライトの残骸を自動除外）。
 - **音声ツールによる明示的な再読込（`reload_flight_plan`）**: 「フライトプランを読み直して」と指示するとキャッシュを破棄して最新プランを再取得します（必要時は `force=true` による強制読込にも対応）。
 - **全世界の空港4桁 ICAO 座標検索（`lookup_airport_coordinates`）**: OurAirports のパブリックドメイン CSV（`airports.csv`）を初回オンデマンド取得＋ローカルディスクキャッシュし、任意の 4 桁 ICAO コード（例: `RJTT`, `OMDB`, `OMAL`, `LFLJ`）から空港名・正確な WGS84 緯度経度・標高・現在地からの磁方位＆距離を瞬時に算出します。座標が省略された `.PLN` の自動補完や、仮想 Direct-To / ILS 検索にも内部連携します。
@@ -78,7 +83,7 @@
 
 | パス | 役割 |
 |---|---|
-| `jaime/` | Jaime 本体パッケージ（`airports.py`, `flight_plan.py`, `telemetry.py`, `autopilot.py`, `audio.py`, `ptt.py`, `live_brain.py`, `brain.py`, `app.py`） |
+| `jaime/` | Jaime 本体パッケージ（`airports.py`, `flight_plan.py`, `notepad.py`, `screen.py`, `telemetry.py`, `autopilot.py`, `audio.py`, `ptt.py`, `live_brain.py`, `brain.py`, `app.py`） |
 | `start.ps1` | PowerShell ワンコマンド起動ランチャー（`./start.ps1`） |
 | `run_jaime.py` | Jaime 起動エントリーポイント |
 | `vendor/simconnect-py313/` | Python 3.13 / MSFS 2024 対応 MIT SimConnect ラッパー |

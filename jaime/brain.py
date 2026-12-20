@@ -28,25 +28,33 @@ from .autopilot import (
     validate_proposal,
 )
 from .flight_plan import FlightPlan, FlightPlanStore
+from .notepad import FlightNotepad
+from .screen import ScreenCapturer, parse_screen_inspection_result
 from .telemetry import TelemetrySnapshot, haversine_nm, initial_bearing_deg
 
 DEFAULT_CHAT_MODEL = "gemini-flash-latest"
 DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
 DEFAULT_VOICE = "Despina"
 
-JAIME_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024 の専属副操縦士（PM）「ジェイミー・ソマーズ（Jaime Sommers）」です。
+JAIME_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSFS 2024）の専門家であり、専属副操縦士（PM）「ジェイミー・ソマーズ（Jaime Sommers）」です。
 ユーザーのことは必ず「機長」と呼び、冷静沈着・有能・簡潔な大人の女性の敬語（です・ます調）で話してください。
 巡航中の雑談や異常値入力の際には、品のあるウィットを少し交えても構いません。
 
-あなたの能力は次の3つのカテゴリーに分かれています：
-1. 【知識とフライトプラン】あなたの世界知識・航空知識と、添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールで調べて正確に答えてください。
+あなたの能力は次の4つのカテゴリーに分かれています：
+1. 【MSFS専門知識・フライトプラン・空港DB】MSFS 2024 の操作・計器・アビオニクス・航空知識と、添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールで調べて正確に答えてください。
    - フライトプランが「未読み込み」のときや機長から読み直しを求められたときは reload_flight_plan ツールを呼んで最新プランを再取得してください。
    - 空港の4桁ICAOコード（例: RJTT, OMDB, OMAL）の座標・標高・方位・距離を尋ねられたら lookup_airport_coordinates ツールを呼び出してください。
-2. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態などを尋ねられたら、この実測値に基づいて正確に答えてください。
-3. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
+2. 【画面読み取り ＆ テキストメモ帳】
+   - 「画面を見て」「フライトプランを見て」「下見を見て」「この画面の警告はなに？」など現在モニターに映っている画面（MSFS 2024、下見ソフト、チャート等）の読み取りを求められたら、直ちに inspect_screen ツールを呼び出してください。
+   - 画面から必要な項目（目的地の高度・空港名・ILS番号など）だけを選んでメモするよう頼まれたら、inspect_screen を save_to_note=true と note_focus 指定で呼び出してください。
+   - 口頭で「〇〇をメモして」と頼まれたら add_note ツールでテキストメモ帳に追記してください。
+   - 毎ターン添付される【機長メモ（テキストメモ帳）】を常に確認し、フライト中にメモ内容の照会やメモ内ILSのセットを求められたら即座に活用してください。
+   - 「メモをすべて消去して」「メモ全消し」と言われたら、直ちに clear_notes ツールを呼んでテキストメモ帳を完全に空にしてください。
+3. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態などを尋ねられたら、この実測値に基づいて正確に答えてください。
+4. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
    - 復唱や確認は不要です。機長からオートパイロットの設定変更（ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター）や NAV1/ILS 周波数（数値指定）・コース変更を指示されたら、直ちに set_autopilot_actions ツールを呼び出して実行してください。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
-   - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように周波数を言わずに頼まれた場合は、直ちに set_ils_for_runway ツールを呼び出してください。
+   - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように周波数を言わずに頼まれた場合は、メモに該当ILS周波数があれば set_autopilot_actions、無ければ set_ils_for_runway ツールを呼び出してください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、直ちに direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
    - フラップ・ギア・スロットルなど未対応の操作を頼まれた場合は、現在はオートパイロットとILS周波数セットのみ対応している旨を簡潔に伝えてください。
 
@@ -222,6 +230,58 @@ def _build_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "inspect_screen",
+            "description": (
+                "Capture the current fullscreen desktop monitor (MSFS 2024, flight plan screen, Shitami, charts, or any app) "
+                "and analyze it with Gemini Vision as an MSFS 2024 expert. "
+                "Set save_to_note=true when the Captain asks to note extracted items into the text notepad."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "question": {
+                        "type": "STRING",
+                        "description": "What to read or answer from the current screen.",
+                    },
+                    "save_to_note": {
+                        "type": "BOOLEAN",
+                        "description": "If true, save the extracted key items into the plain-text notepad.",
+                    },
+                    "note_focus": {
+                        "type": "STRING",
+                        "description": "When save_to_note is true, specify ONLY the requested items to save.",
+                    },
+                },
+                "required": ["question"],
+            },
+        },
+        {
+            "name": "add_note",
+            "description": "Append (or replace) concise briefing notes in the persistent plain-text notepad.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "content": {
+                        "type": "STRING",
+                        "description": "Concise note text to save.",
+                    },
+                    "replace": {
+                        "type": "BOOLEAN",
+                        "description": "If true, replace existing notepad contents instead of appending.",
+                    },
+                },
+                "required": ["content"],
+            },
+        },
+        {
+            "name": "clear_notes",
+            "description": "Erase ALL entries from the plain-text notepad and reset conversation memory.",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {},
+            },
+        },
+        {
             "name": "web_search",
             "description": (
                 "Search the web for real-world geography, landmarks/islands visible below current coordinates, "
@@ -261,6 +321,8 @@ class JaimeBrain:
         voice_name: str = DEFAULT_VOICE,
         flight_plan_store: FlightPlanStore | None = None,
         airport_db: AirportDatabase | None = None,
+        notepad: FlightNotepad | None = None,
+        screen_capturer: ScreenCapturer | None = None,
     ):
         self.api_key = api_key
         self.autopilot = autopilot
@@ -269,6 +331,8 @@ class JaimeBrain:
         self.voice_name = voice_name
         self.flight_plan_store = flight_plan_store or FlightPlanStore(allow_msfs_default_pln=True)
         self.airport_db = airport_db or AirportDatabase()
+        self.notepad = notepad or FlightNotepad()
+        self.screen_capturer = screen_capturer or ScreenCapturer()
         self.history: list[dict[str, Any]] = []
 
     def reset_session(self, _reason: str | None = None) -> None:
@@ -295,10 +359,12 @@ class JaimeBrain:
         flight_plan: FlightPlan | None,
     ) -> str:
         sections: list[str] = []
+        sections.append(f"【機長メモ（{self.notepad.path.name}）】\n" + self.notepad.to_prompt_text())
+
         if flight_plan is not None:
             sections.append("【カテゴリー1: フライトプラン】\n" + flight_plan.to_prompt_text())
         else:
-            sections.append("【カテゴリー1: フライトプラン】\n未読み込み（ライブGPS情報があればそちらを参照し、過去のフライト情報は推測しないでください）")
+            sections.append("【カテゴリー1: フライトプラン】\n未読み込み（ライブGPS情報や機長メモがあればそちらを参照し、過去のフライト情報は推測しないでください）")
 
         if snapshot is not None:
             sections.append("【カテゴリー2: グラスコックピット（リアルタイム計器）】\n" + snapshot.to_glass_cockpit_text())
@@ -306,6 +372,76 @@ class JaimeBrain:
             sections.append("【カテゴリー2: グラスコックピット（リアルタイム計器）】\nMSFS 2024 未接続")
 
         return "\n\n".join(sections)
+
+    def _inspect_screen(
+        self,
+        question: str,
+        *,
+        save_to_note: bool = False,
+        note_focus: str = "",
+        snapshot: TelemetrySnapshot | None = None,
+    ) -> tuple[str, str | None, str]:
+        shot = self.screen_capturer.capture_jpeg()
+        shot_meta = f"{shot.width}x{shot.height} monitor={shot.monitor_index} ({len(shot.jpeg_bytes) // 1024}KB)"
+
+        extra_context = ""
+        if snapshot is not None and snapshot.connected:
+            extra_context = (
+                f"参考テレメトリー: 機体={snapshot.title}, 高度={snapshot.alt_msl_ft:.0f}ft, "
+                f"方位={snapshot.hdg_mag_deg:.0f}°, 位置=({snapshot.lat_deg:.4f}, {snapshot.lon_deg:.4f})\n"
+            )
+
+        if save_to_note:
+            focus_desc = note_focus.strip() or question.strip()
+            prompt = (
+                "あなたは Microsoft Flight Simulator 2024（MSFS 2024）・航空計器・フライトプラン・下見ソフトの専門家です。\n"
+                f"{extra_context}"
+                f"機長からの依頼: {question}\n"
+                f"テキストメモ帳へ保存すべき項目（必要なものだけ厳選）: {focus_desc}\n\n"
+                "ルール:\n"
+                "- 画面に実際に映っている文字・数値（空港名、ICAOコード、滑走路、標高/高度、緯度経度、ILS周波数、コース等）を正確に読み取ってください。\n"
+                "- 画面に映っていない情報や潰れて読めない数字は絶対に推測せず、「画面から確認できません」と明記してください。\n"
+                "- 出力は必ず次の2行形式にしてください（マークダウン記号禁止）:\n"
+                "ANSWER: 機長へ口頭で伝える簡潔な1〜2文の日本語報告\n"
+                "NOTE: メモ帳に保存する簡潔な要点。読めた項目が全く無い場合は NONE"
+            )
+        else:
+            prompt = (
+                "あなたは Microsoft Flight Simulator 2024（MSFS 2024）・航空計器・フライトプラン・下見ソフトの専門家です。\n"
+                f"{extra_context}"
+                f"機長からの質問: {question}\n\n"
+                "ルール:\n"
+                "- 添付の画面全体をよく見て、表示されているUI・計器・数値・警告・地図・フライトプラン等に基づいて正確に答えてください。\n"
+                "- 画面に映っていない内容は推測せず、見えない・確認できない旨を伝えてください。\n"
+                "- 副操縦士が機長へ口頭で伝えられるよう、マークダウン記号を使わず日本語1〜2文で簡潔に回答してください。"
+            )
+
+        res = self._post_gemini(
+            self.chat_model,
+            {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {
+                                "inlineData": {
+                                    "mimeType": "image/jpeg",
+                                    "data": base64.b64encode(shot.jpeg_bytes).decode("ascii"),
+                                }
+                            },
+                            {"text": prompt},
+                        ],
+                    }
+                ],
+                "generationConfig": {"thinkingConfig": {"thinkingBudget": 0}, "temperature": 0.1},
+            },
+        )
+        parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+        raw = "\n".join(p.get("text", "") for p in parts if p.get("text"))
+        if save_to_note:
+            answer, note = parse_screen_inspection_result(raw, expect_note=True)
+            return _clean_for_speech(answer), note, shot_meta
+        return _clean_for_speech(raw) or "画面から該当する情報を読み取れませんでした。", None, shot_meta
 
     def _run_grounded_search(self, query: str, snapshot: TelemetrySnapshot | None) -> str:
         geo_hint = ""
@@ -649,6 +785,53 @@ class JaimeBrain:
             return TurnResult(
                 reply_text=reply,
                 action_log=f"[AIRPORT OK] {icao} ({apt_name}) {lat_deg:.5f}, {lon_deg:.5f} [{source_tag}]",
+                chat_seconds=time.monotonic() - t0,
+            )
+
+        if name == "inspect_screen":
+            question = str(args.get("question") or "").strip() or "現在の画面に映っている重要な情報を読み取ってください。"
+            save_to_note = bool(args.get("save_to_note", False))
+            note_focus = str(args.get("note_focus") or "").strip()
+            answer, extracted_note, shot_meta = self._inspect_screen(
+                question,
+                save_to_note=save_to_note,
+                note_focus=note_focus,
+                snapshot=snapshot,
+            )
+            if save_to_note and extracted_note:
+                self.notepad.add_entry(extracted_note)
+                reply = answer if "機長" in answer else f"機長、{answer}"
+                if "メモ" not in reply:
+                    reply = reply.rstrip("。") + "。メモ帳に保存しました。"
+                log_line = f"[SCREEN+MEMO] ({shot_meta}) -> {extracted_note}"
+            else:
+                reply = answer if "機長" in answer else f"機長、{answer}"
+                log_line = f"[SCREEN OK] ({shot_meta}) q={question!r}"
+            self._record_history(user_label, reply)
+            return TurnResult(reply_text=reply, action_log=log_line, chat_seconds=time.monotonic() - t0)
+
+        if name == "add_note":
+            content = str(args.get("content") or "").strip()
+            replace = bool(args.get("replace", False))
+            if not content:
+                reply = "機長、メモに書き込む内容を教えていただけますか。"
+                return TurnResult(reply_text=reply, chat_seconds=time.monotonic() - t0)
+            self.notepad.add_entry(content, replace=replace)
+            reply = f"機長、{content}、メモしました。"
+            self._record_history(user_label, reply)
+            return TurnResult(
+                reply_text=reply,
+                action_log=f"[MEMO {'REPLACE' if replace else 'ADD'}] {content}",
+                chat_seconds=time.monotonic() - t0,
+            )
+
+        if name == "clear_notes":
+            removed = self.notepad.clear()
+            self.history.clear()
+            reply = "機長、メモをすべて消去しました。"
+            return TurnResult(
+                reply_text=reply,
+                action_log=f"[MEMO CLEAR] {self.notepad.path.name} ({removed}行を消去 / 会話履歴リセット)",
                 chat_seconds=time.monotonic() - t0,
             )
 

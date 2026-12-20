@@ -11,6 +11,7 @@ lib/*.dll
 .env.*
 *.local.json
 *.local.md
+*.local.txt
 docs/private/
 
 # Build / test / runtime log artifacts

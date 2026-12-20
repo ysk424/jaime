@@ -11,8 +11,9 @@
 
 ### v0.1 の 3 カテゴリー設計
 
-1. **カテゴリー1：ジェイミーの知識 ＋ フライトプラン**
-   - Gemini の世界知識＋必要時の Web 検索（Google Search Grounding：`「下に見える島はなにかな？」` 等に現在座標付きで回答）
+1. **カテゴリー1：MSFS 専門知識 ＋ フライトプラン ＋ 画面読取＆テキストメモ帳**
+   - Gemini の世界知識＋MSFS 2024 専門知識＋必要時の Web 検索（Google Search Grounding：`「下に見える島はなにかな？」` 等に現在座標付きで回答）
+   - **オンデマンド画面読取＆永続テキストメモ帳（`inspect_screen` / `add_note` / `clear_notes`）**：MSFS 2024 や事前準備ツール（下見・チャート等）のフルスクリーン画面を質問時だけ 1 枚キャプチャして Gemini Vision で解析（待機コスト 0 円）。「フライトプランを見て目的地の高度・空港名・ILS 番号をメモして」で必要な項目だけを `jaime_memo.local.txt` に保存し、Live セッション切断後やミッション開始後もフライト中ずっと参照・ILS セットに活用できます。「メモをすべて消去して」でメモ帳と会話記憶を完全リセットします。
    - **ミッションごとの自動切り分け＆フライトプラン再読込ツール**：SimConnect の `RequestSystemState("FlightPlan")`・MSFS 2024 標準 `CUSTOMFLIGHT.PLN`・システムイベント（`FlightLoaded` / `FlightPlanActivated` / `FlightPlanDeactivated`）を監視し、ミッション切替時に前回のプラン・会話記憶を自動リセット。`reload_flight_plan` ツールで音声からいつでも即再読込でき、現在位置・ライブ GPS との整合性チェックで前回残骸を自動除外します（明示指定 `--pln`、デスクトップ探索 `--desktop-pln`）。
    - **空港4桁 ICAO 座標検索ツール（OurAirports 連携）**：`lookup_airport_coordinates` ツールにより、OurAirports 公開 CSV（ローカルキャッシュ）から任意の4桁 ICAO コード（`RJTT`, `OMDB`, `LFLJ` 等）の正確な緯度・経度・標高・現在地からの磁方位＆距離を瞬時に取得でき、仮想 Direct-To や `.PLN` 座標補完にも自動連携します。
 2. **カテゴリー2：副操縦士用グラスコックピット（リアルタイム・テレメトリー）**
@@ -52,6 +53,8 @@ py -3.13 -m venv .venv
 - `--mode live|rest`: 通信モード（デフォルト: `live` = **`gemini-4-live` 双方向音声ストリーミング**）
 - `--idle-timeout 25`: Live セッション無操作時の自動切断秒数（デフォルト: 25 秒、待機コスト 0 円）
 - `--pln <path>`: 特定の `.PLN` ファイルを明示指定（省略時は MSFS 2024 のアクティブ `.PLN` を SimConnect から自動取得＆整合性検証）
+- `--memo <path>`: テキストメモ帳ファイルのパス（デフォルト: リポジトリ直下の `jaime_memo.local.txt`）
+- `--monitor <num>`: 画面読み取り対象のモニター番号（`1`=メイン画面、`0`=全モニター結合 / デフォルト: `1`）
 - `--desktop-pln`: SimConnect で取得できない場合にデスクトップの最新 `.pln` をフォールバック使用
 - `--button 65`: PTT ボタン番号（デフォルト: MOZA MTQ Throttle Panel の Button 65）
 - `--mic "USB Microphone"`: マイク検索語
@@ -85,7 +88,7 @@ py -3.13 -m venv .venv
 
 ### 3-Category Architecture (v0.1)
 
-1. **Knowledge, Flight Plan & Airport DB**: Gemini world knowledge + on-demand Google Search grounding (`web_search`) + **mission-isolated automatic flight plan loading** (`RequestSystemState("FlightPlan")`, default `CUSTOMFLIGHT.PLN`, and flight lifecycle events) with geographic/GPS cross-checking and on-demand `reload_flight_plan` tool + **OurAirports 4-letter ICAO coordinate lookup (`lookup_airport_coordinates`)** cached locally.
+1. **MSFS Expertise, Flight Plan, Airport DB, Screen Vision & Plain-Text Notepad**: Gemini world & MSFS 2024 expertise + on-demand Google Search grounding (`web_search`) + **on-demand fullscreen screen capture (`inspect_screen`)** for MSFS 2024, pre-flight briefing tools, or charts (zero idle cost) + **persistent plain-text flight notepad (`jaime_memo.local.txt`, `--memo`, `add_note`, `clear_notes`)** preserved across Live idle disconnects and mission starts until explicitly cleared + **mission-isolated automatic flight plan loading** (`RequestSystemState("FlightPlan")`, default `CUSTOMFLIGHT.PLN`, and flight lifecycle events) with geographic/GPS cross-checking and on-demand `reload_flight_plan` tool + **OurAirports 4-letter ICAO coordinate lookup (`lookup_airport_coordinates`)** cached locally.
 2. **Co-pilot Glass Cockpit (Telemetry)**: Continuous lightweight SimConnect polling via the vendored zero-dependency MIT package `vendor/simconnect-py313`, covering 48 SimVars including live GPS navigation/approach state and NAV1 ILS/LOC/GS receivers.
 3. **Immediate Autopilot, ILS & Virtual Direct-To**: Single-turn immediate execution with envelope safety guards and read-back verification—covering HDG / ALT / VS / NAV / APR / AP Master, NAV1 ILS frequency & course tuning (`set_autopilot_actions` / `set_ils_for_runway`), and **Virtual Direct-To (`direct_to_waypoint`)** that computes magnetic bearing & distance and immediately steers via HDG mode.
 
