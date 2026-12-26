@@ -1,4 +1,4 @@
-"""Shared-mode Windows HID PTT listener for MOZA MTQ Throttle Panel (Button 65)."""
+"""Shared-mode Windows HID PTT listener (default: VKBsim Gladiator EVO R, Button 5)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,9 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 
-DEFAULT_VID = 0x346E  # Gudsen / MOZA
-DEFAULT_PID = 0x1101  # MOZA MTQ Throttle Panel
-DEFAULT_BUTTON = 65
+DEFAULT_VID = 0x231D  # VKB
+DEFAULT_PID = 0x0200  # VKBsim Gladiator EVO R
+DEFAULT_BUTTON = 5
 
 _DIGCF_PRESENT = 0x00000002
 _DIGCF_DEVICEINTERFACE = 0x00000010

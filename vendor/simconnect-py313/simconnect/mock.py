@@ -113,6 +113,9 @@ class MockSimConnect:
             "INDICATED ALTITUDE": (alt_ft, "feet"),
             "PLANE ALTITUDE": (alt_ft, "feet"),
             "PLANE ALT ABOVE GROUND": (max(0.0, alt_ft - 450.0), "feet"),
+            "PLANE ALT ABOVE GROUND MINUS CG": (max(0.0, alt_ft - 456.0), "feet"),
+            "RADIO HEIGHT": (max(0.0, alt_ft - 456.0), "feet"),
+            "GEAR TOTAL PCT EXTENDED": (100.0 if self._overrides.get("GEAR HANDLE POSITION", 0) else 0.0, "percent"),
             "BAROMETER PRESSURE": (baro_mb, "millibars"),
             "KOHLSMAN SETTING MB": (baro_mb, "millibars"),
             "KOHLSMAN SETTING MB:1": (baro_mb, "millibars"),
@@ -130,7 +133,20 @@ class MockSimConnect:
             "TURN INDICATOR RATE": (1.5 * math.cos(t * 0.3), "degrees"),
             "TURN COORDINATOR BALL": (15.0 * math.sin(t * 0.5), "position"),
             "AIRSPEED INDICATED": (108.0 + 8.0 * math.cos(t * 0.2), "knots"),
+            "AIRSPEED BARBER POLE": (236.0, "knots"),
             "AIRSPEED TRUE": (116.0 + 8.0 * math.cos(t * 0.2), "knots"),
+            "OVERSPEED WARNING": (0, "bool"),
+            "STALL WARNING": (0, "bool"),
+            "LIGHT LANDING": (int(self._overrides.get("LIGHT LANDING", 1)), "bool"),
+            "LIGHT TAXI": (int(self._overrides.get("LIGHT TAXI", 0)), "bool"),
+            "LIGHT BEACON": (int(self._overrides.get("LIGHT BEACON", 1)), "bool"),
+            "LIGHT NAV": (int(self._overrides.get("LIGHT NAV", 1)), "bool"),
+            "LIGHT STROBE": (int(self._overrides.get("LIGHT STROBE", 1)), "bool"),
+            "LIGHT RECOGNITION": (int(self._overrides.get("LIGHT RECOGNITION", 0)), "bool"),
+            "LIGHT WING": (int(self._overrides.get("LIGHT WING", 0)), "bool"),
+            "LIGHT LOGO": (int(self._overrides.get("LIGHT LOGO", 0)), "bool"),
+            "CABIN NO SMOKING ALERT SWITCH": (int(self._overrides.get("CABIN NO SMOKING ALERT SWITCH", 0)), "bool"),
+            "CABIN SEATBELTS ALERT SWITCH": (int(self._overrides.get("CABIN SEATBELTS ALERT SWITCH", 0)), "bool"),
             "VERTICAL SPEED": (400.0 * math.cos(t * 0.2), "feet/minute"),
             "ADF RADIAL": ((280.0 + 10.0 * math.sin(t * 0.1)) % 360.0, "degrees"),
             "ADF CARD": (float(self._overrides.get("ADF CARD", 0.0)) % 360.0, "degrees"),
@@ -259,6 +275,30 @@ class MockSimConnect:
             self._overrides["AUTOPILOT MASTER"] = 1
         elif evt == "AUTOPILOT_OFF":
             self._overrides["AUTOPILOT MASTER"] = 0
+        elif evt == "LANDING_LIGHTS_SET":
+            self._overrides["LIGHT LANDING"] = 1 if data else 0
+        elif evt == "TAXI_LIGHTS_SET":
+            self._overrides["LIGHT TAXI"] = 1 if data else 0
+        elif evt == "BEACON_LIGHTS_SET":
+            self._overrides["LIGHT BEACON"] = 1 if data else 0
+        elif evt == "NAV_LIGHTS_SET":
+            self._overrides["LIGHT NAV"] = 1 if data else 0
+        elif evt == "STROBES_SET":
+            self._overrides["LIGHT STROBE"] = 1 if data else 0
+        elif evt == "TOGGLE_RECOGNITION_LIGHTS":
+            self._overrides["LIGHT RECOGNITION"] = 0 if self._overrides.get("LIGHT RECOGNITION", 0) else 1
+        elif evt == "TOGGLE_WING_LIGHTS":
+            self._overrides["LIGHT WING"] = 0 if self._overrides.get("LIGHT WING", 0) else 1
+        elif evt == "TOGGLE_LOGO_LIGHTS":
+            self._overrides["LIGHT LOGO"] = 0 if self._overrides.get("LIGHT LOGO", 0) else 1
+        elif evt == "CABIN_NO_SMOKING_ALERT_SWITCH_TOGGLE":
+            self._overrides["CABIN NO SMOKING ALERT SWITCH"] = (
+                0 if self._overrides.get("CABIN NO SMOKING ALERT SWITCH", 0) else 1
+            )
+        elif evt == "CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE":
+            self._overrides["CABIN SEATBELTS ALERT SWITCH"] = (
+                0 if self._overrides.get("CABIN SEATBELTS ALERT SWITCH", 0) else 1
+            )
         elif evt == "HEADING_BUG_INC":
             self._overrides["AUTOPILOT HEADING LOCK DIR"] = (
                 float(self._overrides.get("AUTOPILOT HEADING LOCK DIR", 0.0)) + 1.0

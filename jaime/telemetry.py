@@ -49,7 +49,10 @@ GLASS_COCKPIT_SIMVARS: list[dict[str, str]] = [
     {"name": "PLANE LONGITUDE", "units": "degrees"},
     {"name": "PLANE ALTITUDE", "units": "feet"},
     {"name": "PLANE ALT ABOVE GROUND", "units": "feet"},
+    {"name": "PLANE ALT ABOVE GROUND MINUS CG", "units": "feet"},
+    {"name": "RADIO HEIGHT", "units": "feet"},
     {"name": "AIRSPEED INDICATED", "units": "knots"},
+    {"name": "AIRSPEED BARBER POLE", "units": "knots"},
     {"name": "GROUND VELOCITY", "units": "knots"},
     {"name": "VERTICAL SPEED", "units": "feet per minute"},
     {"name": "PLANE HEADING DEGREES MAGNETIC", "units": "degrees"},
@@ -75,6 +78,19 @@ GLASS_COCKPIT_SIMVARS: list[dict[str, str]] = [
     {"name": "NAV HAS GLIDE SLOPE:1", "units": "bool"},
     {"name": "FLAPS HANDLE PERCENT", "units": "percent"},
     {"name": "GEAR HANDLE POSITION", "units": "bool"},
+    {"name": "GEAR TOTAL PCT EXTENDED", "units": "percent"},
+    {"name": "OVERSPEED WARNING", "units": "bool"},
+    {"name": "STALL WARNING", "units": "bool"},
+    {"name": "LIGHT LANDING", "units": "bool"},
+    {"name": "LIGHT TAXI", "units": "bool"},
+    {"name": "LIGHT BEACON", "units": "bool"},
+    {"name": "LIGHT NAV", "units": "bool"},
+    {"name": "LIGHT STROBE", "units": "bool"},
+    {"name": "LIGHT RECOGNITION", "units": "bool"},
+    {"name": "LIGHT WING", "units": "bool"},
+    {"name": "LIGHT LOGO", "units": "bool"},
+    {"name": "CABIN NO SMOKING ALERT SWITCH", "units": "bool"},
+    {"name": "CABIN SEATBELTS ALERT SWITCH", "units": "bool"},
     # Live GPS / Flight plan progress SimVars
     {"name": "GPS IS ACTIVE FLIGHT PLAN", "units": "bool"},
     {"name": "GPS FLIGHT PLAN WP COUNT", "units": "number"},
@@ -112,6 +128,37 @@ def initial_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> f
     x = math.sin(dl) * math.cos(p2)
     y = math.cos(p1) * math.sin(p2) - math.sin(p1) * math.cos(p2) * math.cos(dl)
     return math.degrees(math.atan2(x, y)) % 360.0
+
+
+def format_clock_direction_ja(relative_bearing_deg: float) -> tuple[str, int]:
+    """Convert nose-relative bearing [0, 360) into 36-sector clock direction in Japanese.
+
+    12 o'clock = straight ahead (0 deg). Each 10-degree sector (0..35) maps to
+    '<hour>時', '<hour>時より少し右' (+10 deg), or '<hour>時より少し左' (-10 deg).
+    Example: 100 deg -> sector 10 -> ('3時より少し右', 10).
+    """
+    sector = int(round((relative_bearing_deg % 360.0) / 10.0)) % 36
+    hour_idx = ((sector + 1) // 3) % 12
+    hour = 12 if hour_idx == 0 else hour_idx
+    offset_code = (sector + 1) % 3  # 0: -10 deg (少し左), 1: 0 deg (ちょうど), 2: +10 deg (少し右)
+    if offset_code == 0:
+        return (f"{hour}時より少し左", sector)
+    if offset_code == 2:
+        return (f"{hour}時より少し右", sector)
+    return (f"{hour}時", sector)
+
+
+def relative_bearing_to_target_deg(
+    snapshot: TelemetrySnapshot,
+    target_lat_deg: float,
+    target_lon_deg: float,
+) -> float:
+    """Compute relative bearing [0, 360) from aircraft nose (0 = dead ahead, 90 = right) to target."""
+    true_brg = initial_bearing_deg(snapshot.lat_deg, snapshot.lon_deg, target_lat_deg, target_lon_deg)
+    if snapshot.hdg_true_deg is not None:
+        return (true_brg - snapshot.hdg_true_deg) % 360.0
+    mag_brg = snapshot.true_to_magnetic(true_brg)
+    return (mag_brg - snapshot.hdg_mag_deg) % 360.0
 
 
 def _ang_diff_deg(a: float, b: float) -> float:
@@ -359,6 +406,22 @@ class TelemetrySnapshot:
     gps_is_approach_loaded: bool = False
     gps_is_approach_active: bool = False
     hdg_true_deg: float | None = None
+    alt_agl_minus_cg_ft: float | None = None
+    radio_height_ft: float | None = None
+    gear_extended_pct: float | None = None
+    barber_pole_kt: float | None = None
+    overspeed_warning: bool = False
+    stall_warning: bool = False
+    landing_lights_on: bool | None = None
+    taxi_lights_on: bool | None = None
+    beacon_lights_on: bool | None = None
+    nav_lights_on: bool | None = None
+    strobe_lights_on: bool | None = None
+    recognition_lights_on: bool | None = None
+    wing_lights_on: bool | None = None
+    logo_lights_on: bool | None = None
+    no_smoking_on: bool | None = None
+    seatbelts_on: bool | None = None
 
     def true_to_magnetic(self, true_deg: float) -> float:
         """Convert true bearing to magnetic heading using live MSFS magnetic variation."""
@@ -367,11 +430,51 @@ class TelemetrySnapshot:
         mag_offset = (self.hdg_mag_deg - self.hdg_true_deg + 180.0) % 360.0 - 180.0
         return (true_deg + mag_offset) % 360.0
 
+    def magnetic_to_true(self, mag_deg: float) -> float:
+        """Convert magnetic heading to true heading using live MSFS magnetic variation."""
+        if self.hdg_true_deg is None:
+            return mag_deg % 360.0
+        mag_offset = (self.hdg_mag_deg - self.hdg_true_deg + 180.0) % 360.0 - 180.0
+        return (mag_deg - mag_offset) % 360.0
+
+    def wheel_agl_ft(self, gear_height_estimate_ft: float = 5.5) -> float:
+        """Estimated main-wheel height above surface in feet (PC-12 NGX measured static CG height ~5.5 ft)."""
+        if self.alt_agl_minus_cg_ft is not None:
+            return max(0.0, self.alt_agl_minus_cg_ft)
+        if self.radio_height_ft is not None:
+            return max(0.0, self.radio_height_ft)
+        return max(0.0, self.alt_agl_ft - gear_height_estimate_ft)
+
+    @property
+    def gear_down_and_locked(self) -> bool:
+        """True when landing gear is extended and locked (handles both 0..1 ratio and 0..100 percent from MSFS)."""
+        if self.gear_extended_pct is not None:
+            val = self.gear_extended_pct
+            # MSFS 2024 SimConnect returns GEAR TOTAL PCT EXTENDED in 0.0..1.0 even with units='percent'
+            if 0.0 <= val <= 1.05:
+                return val >= 0.95
+            return val >= 95.0
+        return self.gear_down
+
     @classmethod
     def from_simdata(cls, data: dict[str, Any], ts: float | None = None) -> TelemetrySnapshot:
         dist_m = float(data.get("GPS WP DISTANCE") or 0.0)
         raw_true_hdg = data.get("PLANE HEADING DEGREES TRUE")
         raw_wp_brg = data.get("GPS WP BEARING")
+        raw_agl_cg = data.get("PLANE ALT ABOVE GROUND MINUS CG")
+        raw_radio_h = data.get("RADIO HEIGHT")
+        raw_gear_pct = data.get("GEAR TOTAL PCT EXTENDED")
+        raw_barber = data.get("AIRSPEED BARBER POLE")
+        raw_ldg_light = data.get("LIGHT LANDING")
+        raw_taxi_light = data.get("LIGHT TAXI")
+        raw_bcn_light = data.get("LIGHT BEACON")
+        raw_nav_light = data.get("LIGHT NAV")
+        raw_str_light = data.get("LIGHT STROBE")
+        raw_rec_light = data.get("LIGHT RECOGNITION")
+        raw_wng_light = data.get("LIGHT WING")
+        raw_lgo_light = data.get("LIGHT LOGO")
+        raw_no_smk = data.get("CABIN NO SMOKING ALERT SWITCH")
+        raw_seatbelt = data.get("CABIN SEATBELTS ALERT SWITCH")
         return cls(
             timestamp=ts if ts is not None else time.time(),
             connected=True,
@@ -380,7 +483,10 @@ class TelemetrySnapshot:
             lon_deg=float(data.get("PLANE LONGITUDE") or 0.0),
             alt_msl_ft=float(data.get("PLANE ALTITUDE") or 0.0),
             alt_agl_ft=float(data.get("PLANE ALT ABOVE GROUND") or 0.0),
+            alt_agl_minus_cg_ft=float(raw_agl_cg) if raw_agl_cg is not None else None,
+            radio_height_ft=float(raw_radio_h) if raw_radio_h is not None else None,
             ias_kt=float(data.get("AIRSPEED INDICATED") or 0.0),
+            barber_pole_kt=float(raw_barber) if raw_barber is not None else None,
             gs_kt=float(data.get("GROUND VELOCITY") or 0.0),
             vs_fpm=float(data.get("VERTICAL SPEED") or 0.0),
             hdg_mag_deg=float(data.get("PLANE HEADING DEGREES MAGNETIC") or 0.0) % 360.0,
@@ -406,6 +512,19 @@ class TelemetrySnapshot:
             nav1_has_gs=bool(data.get("NAV HAS GLIDE SLOPE:1")),
             flaps_pct=float(data.get("FLAPS HANDLE PERCENT") or 0.0),
             gear_down=bool(data.get("GEAR HANDLE POSITION")),
+            gear_extended_pct=float(raw_gear_pct) if raw_gear_pct is not None else None,
+            overspeed_warning=bool(data.get("OVERSPEED WARNING")),
+            stall_warning=bool(data.get("STALL WARNING")),
+            landing_lights_on=bool(raw_ldg_light) if raw_ldg_light is not None else None,
+            taxi_lights_on=bool(raw_taxi_light) if raw_taxi_light is not None else None,
+            beacon_lights_on=bool(raw_bcn_light) if raw_bcn_light is not None else None,
+            nav_lights_on=bool(raw_nav_light) if raw_nav_light is not None else None,
+            strobe_lights_on=bool(raw_str_light) if raw_str_light is not None else None,
+            recognition_lights_on=bool(raw_rec_light) if raw_rec_light is not None else None,
+            wing_lights_on=bool(raw_wng_light) if raw_wng_light is not None else None,
+            logo_lights_on=bool(raw_lgo_light) if raw_lgo_light is not None else None,
+            no_smoking_on=bool(raw_no_smk) if raw_no_smk is not None else None,
+            seatbelts_on=bool(raw_seatbelt) if raw_seatbelt is not None else None,
             gps_active_plan=bool(data.get("GPS IS ACTIVE FLIGHT PLAN")),
             gps_wp_count=int(round(float(data.get("GPS FLIGHT PLAN WP COUNT") or 0.0))),
             gps_wp_index=int(round(float(data.get("GPS FLIGHT PLAN WP INDEX") or 0.0))),
@@ -454,6 +573,24 @@ class TelemetrySnapshot:
             f"機体構成: フラップ {self.flaps_pct:.0f}% / ギア={'ダウン' if self.gear_down else 'アップ'}",
         ]
 
+        overhead_parts: list[str] = []
+        if self.landing_lights_on is not None:
+            overhead_parts.append(f"着陸灯={'ON' if self.landing_lights_on else 'OFF'}")
+        if self.taxi_lights_on is not None:
+            overhead_parts.append(f"タキシー灯={'ON' if self.taxi_lights_on else 'OFF'}")
+        if self.beacon_lights_on is not None:
+            overhead_parts.append(f"ビーコン={'ON' if self.beacon_lights_on else 'OFF'}")
+        if self.nav_lights_on is not None:
+            overhead_parts.append(f"NAV灯={'ON' if self.nav_lights_on else 'OFF'}")
+        if self.strobe_lights_on is not None:
+            overhead_parts.append(f"ストロボ={'ON' if self.strobe_lights_on else 'OFF'}")
+        if self.no_smoking_on is not None:
+            overhead_parts.append(f"禁煙={'ON' if self.no_smoking_on else 'OFF'}")
+        if self.seatbelts_on is not None:
+            overhead_parts.append(f"シートベルト={'ON' if self.seatbelts_on else 'OFF'}")
+        if overhead_parts:
+            lines.append("オーバーヘッド(ライト・サイン): " + " / ".join(overhead_parts))
+
         if self.nav1_active_mhz > 0:
             sig_parts: list[str] = []
             if self.nav1_ident:
@@ -471,8 +608,17 @@ class TelemetrySnapshot:
         if self.gps_active_plan:
             leg = f"{self.gps_prev_id or '?'} -> {self.gps_next_id or '?'}"
             wp_pos = f"{self.gps_wp_index}/{self.gps_wp_count}" if self.gps_wp_count > 0 else "-"
+            wp_clock_str = ""
+            if abs(self.gps_next_lat_deg) > 0.01 or abs(self.gps_next_lon_deg) > 0.01:
+                rel_wp = relative_bearing_to_target_deg(self, self.gps_next_lat_deg, self.gps_next_lon_deg)
+                wp_clock_ja, _ = format_clock_direction_ja(rel_wp)
+                wp_clock_str = f" ({wp_clock_ja})"
+            elif self.gps_wp_bearing_deg is not None:
+                rel_wp = (self.gps_wp_bearing_deg - self.hdg_mag_deg) % 360.0
+                wp_clock_ja, _ = format_clock_direction_ja(rel_wp)
+                wp_clock_str = f" ({wp_clock_ja})"
             lines.append(
-                f"GPS航法: レグ {leg} (WP {wp_pos}) / 次WP距離 {self.gps_wp_distance_nm:.1f} NM / "
+                f"GPS航法: レグ {leg} (WP {wp_pos}) / 次WP距離 {self.gps_wp_distance_nm:.1f} NM{wp_clock_str} / "
                 f"推奨針路 DTK {self.gps_desired_track_deg:03.0f}° / 次WP ETE {_fmt_ete(self.gps_wp_ete_s)} / "
                 f"目的地まで {_fmt_ete(self.gps_total_ete_s)}"
             )
@@ -513,8 +659,26 @@ class TelemetryMonitor:
         self._sys_state_req_id: int = 9000
         self._mission_generation: int = 0
         self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._fast_poll_interval_s: float | None = None
+        self._snapshot_listeners: list[Callable[[TelemetrySnapshot], None]] = []
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
+
+    def set_fast_poll(self, interval_s: float | None) -> None:
+        """Temporarily accelerate telemetry polling (e.g. 0.1s during approach assist) and wake loop immediately."""
+        with self._snapshot_lock:
+            self._fast_poll_interval_s = max(0.05, float(interval_s)) if interval_s is not None else None
+        self._wake_event.set()
+
+    def add_snapshot_listener(self, cb: Callable[[TelemetrySnapshot], None]) -> None:
+        with self._snapshot_lock:
+            if cb not in self._snapshot_listeners:
+                self._snapshot_listeners.append(cb)
+
+    def remove_snapshot_listener(self, cb: Callable[[TelemetrySnapshot], None]) -> None:
+        with self._snapshot_lock:
+            self._snapshot_listeners = [fn for fn in self._snapshot_listeners if fn != cb]
 
     @property
     def connected(self) -> bool:
@@ -554,6 +718,7 @@ class TelemetryMonitor:
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._wake_event.set()
         if self._thread is not None:
             self._thread.join(timeout=3.0)
             self._thread = None
@@ -660,10 +825,16 @@ class TelemetryMonitor:
         with self._snapshot_lock:
             prev = self._snapshot
             self._snapshot = snap
+            listeners = list(self._snapshot_listeners)
 
         jump_reason = self._detect_mission_jump(prev, snap)
         if jump_reason is not None:
             self._notify_mission_change(jump_reason)
+        for cb in listeners:
+            try:
+                cb(snap)
+            except Exception:
+                pass
         return snap
 
     def query_active_flight_plan_path(self, timeout_s: float = 0.8) -> Path | None:
@@ -886,10 +1057,13 @@ class TelemetryMonitor:
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             if self._ensure_connected():
-                self.refresh_now(timeout_s=1.0)
+                with self._snapshot_lock:
+                    interval = self._fast_poll_interval_s or self.poll_interval_s
+                self.refresh_now(timeout_s=min(1.0, max(0.3, interval * 3.0)))
                 if time.monotonic() - self._last_pln_query >= self.flight_plan_poll_interval_s:
                     self.query_active_flight_plan_path(timeout_s=0.5)
-                self._stop_event.wait(self.poll_interval_s)
+                self._wake_event.wait(interval)
             else:
-                self._stop_event.wait(3.0)
+                self._wake_event.wait(3.0)

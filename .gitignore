@@ -6,13 +6,23 @@ venv/
 *.dll
 lib/*.dll
 
-# Local secrets and private notes (never commit)
+# Local secrets, private notes, and local pre-recorded audio (never commit)
 .env
 .env.*
 *.local.json
 *.local.md
 *.local.txt
 docs/private/
+*.wav
+*.mp3
+*.ogg
+*.m4a
+*.flac
+voices/**/*.wav
+voices/**/*.mp3
+voices/**/*.ogg
+voices/**/*.m4a
+voices/**/*.flac
 
 # Build / test / runtime log artifacts
 logs/

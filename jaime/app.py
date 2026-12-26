@@ -10,7 +10,8 @@ import urllib.error
 
 import sounddevice as sd
 
-from .airports import AirportDatabase
+from .airports import AirportDatabase, RunwayDatabase
+from .approach import VOICE_FILE_SPECS, ApproachAssistant, default_voices_dir
 from .audio import (
     DEFAULT_MIC_QUERY,
     MicRecorder,
@@ -22,6 +23,7 @@ from .audio import (
 )
 from .autopilot import AutopilotController
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_TTS_MODEL, DEFAULT_VOICE, JaimeBrain, load_gemini_api_key
+from .flight_guard import FlightGuard
 from .flight_plan import FlightPlanStore
 from .live_brain import DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_LIVE_MODEL, GeminiLiveBrain
 from .notepad import FlightNotepad
@@ -45,6 +47,8 @@ def run_jaime(args: argparse.Namespace) -> int:
 
     airport_db = AirportDatabase()
     airport_db.prewarm_async()
+    runway_db = RunwayDatabase()
+    runway_db.prewarm_async()
 
     notepad = FlightNotepad(path=args.memo)
     screen_capturer = ScreenCapturer(monitor_index=args.monitor)
@@ -60,12 +64,18 @@ def run_jaime(args: argparse.Namespace) -> int:
     use_live = args.mode == "live"
     live_brain: GeminiLiveBrain | None = None
     rest_brain: JaimeBrain | None = None
+    approach_assistant: ApproachAssistant | None = None
+    flight_guard: FlightGuard | None = None
     last_logged_rejection: str | None = None
 
     def on_mission_change(reason: str) -> None:
         nonlocal last_logged_rejection
         last_logged_rejection = None
         pln_store.clear()
+        if approach_assistant is not None:
+            approach_assistant.stop(f"ミッション切替 ({reason})")
+        if flight_guard is not None:
+            flight_guard.reset_for_mission()
         if live_brain is not None:
             live_brain.reset_session(reason)
         if rest_brain is not None:
@@ -90,6 +100,21 @@ def run_jaime(args: argparse.Namespace) -> int:
         snapshot=init_snapshot,
     )
     autopilot = AutopilotController(monitor=monitor)
+    approach_assistant = ApproachAssistant(
+        monitor=monitor,
+        airport_db=airport_db,
+        runway_db=runway_db,
+        voices_dir=args.voices_dir,
+        on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
+    )
+    loaded_voices, _missing_voices = approach_assistant.voice.reload_clips()
+    flight_guard = FlightGuard(
+        monitor=monitor,
+        voice=approach_assistant.voice,
+        enabled=not bool(args.no_flight_guard),
+        on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
+    )
+    flight_guard.start()
 
     if use_live:
         live_brain = GeminiLiveBrain(
@@ -103,6 +128,8 @@ def run_jaime(args: argparse.Namespace) -> int:
             airport_db=airport_db,
             notepad=notepad,
             screen_capturer=screen_capturer,
+            approach_assistant=approach_assistant,
+            flight_guard=flight_guard,
         )
     else:
         rest_brain = JaimeBrain(
@@ -115,6 +142,8 @@ def run_jaime(args: argparse.Namespace) -> int:
             airport_db=airport_db,
             notepad=notepad,
             screen_capturer=screen_capturer,
+            approach_assistant=approach_assistant,
+            flight_guard=flight_guard,
         )
 
     ptt = HidPttListener(vid=args.vid, pid=args.pid, button=args.button)
@@ -141,6 +170,8 @@ def run_jaime(args: argparse.Namespace) -> int:
     else:
         print("フライトプラン: 未検出（ミッション開始時に自動取得／ライブGPS連携）")
     print(f"メモ帳      : {notepad.summary_status()}  ({notepad.path})")
+    print(f"進入補助音声: {len(loaded_voices)}/{len(VOICE_FILE_SPECS)} 件読込済  ({approach_assistant.voice.voices_dir})")
+    print(f"常時監視    : {flight_guard.status_summary_ja()}")
     mon_label = "全モニター" if args.monitor == 0 else f"モニター {args.monitor}"
     print(f"画面読取    : {mon_label}（オンデマンド取得・待機コスト 0円）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
@@ -241,8 +272,21 @@ def run_jaime(args: argparse.Namespace) -> int:
         except urllib.error.HTTPError as exc:
             body = exc.read().decode("utf-8", errors="replace")[:240]
             print(f"[NG] Gemini API エラー (HTTP {exc.code}): {body}", file=sys.stderr, flush=True)
+            if live_brain is not None:
+                live_brain.reset_session(None)
+            if not args.no_tts and approach_assistant is not None:
+                approach_assistant.voice.start()
+                approach_assistant.voice.enqueue("retry", high_priority=True)
+            print(f"[{time.strftime('%H:%M:%S')}] [READY  ] 待機中", flush=True)
         except Exception as exc:
-            print(f"[NG] 処理エラー: {exc}", file=sys.stderr, flush=True)
+            detail = str(exc) or type(exc).__name__
+            print(f"[NG] 処理エラー ({type(exc).__name__}): {detail}", file=sys.stderr, flush=True)
+            if live_brain is not None:
+                live_brain.reset_session(None)
+            if not args.no_tts and approach_assistant is not None:
+                approach_assistant.voice.start()
+                approach_assistant.voice.enqueue("retry", high_priority=True)
+            print(f"[{time.strftime('%H:%M:%S')}] [READY  ] 待機中", flush=True)
         finally:
             busy = False
 
@@ -254,6 +298,10 @@ def run_jaime(args: argparse.Namespace) -> int:
         if recording:
             recorder.stop_to_wav()
         recorder.close()
+        if flight_guard is not None:
+            flight_guard.stop()
+        if approach_assistant is not None:
+            approach_assistant.close()
         if live_brain is not None:
             live_brain.close()
         monitor.stop()
@@ -278,6 +326,17 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="テキストメモ帳ファイルのパス（デフォルト: リポジトリ直下の jaime_memo.local.txt）",
+    )
+    parser.add_argument(
+        "--voices-dir",
+        type=Path,
+        default=default_voices_dir(),
+        help="進入補助・常時監視用の事前録音 WAV フォルダ（デフォルト: voices/approach）",
+    )
+    parser.add_argument(
+        "--no-flight-guard",
+        action="store_true",
+        help="起動時の常時フライト監視（速度超過・フラップ・バンク・失速・着陸灯）を無効にする",
     )
     parser.add_argument(
         "--monitor",

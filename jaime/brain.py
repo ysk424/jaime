@@ -18,6 +18,7 @@ import winreg
 import numpy as np
 
 from .airports import AirportDatabase
+from .approach import ApproachAssistant
 from .autopilot import (
     AutopilotController,
     AutopilotProposal,
@@ -25,12 +26,20 @@ from .autopilot import (
     parse_ils_search_result,
     parse_latlon_search_result,
     resolve_direct_to_target,
+    validate_overhead_switches,
     validate_proposal,
 )
+from .flight_guard import FlightGuard
 from .flight_plan import FlightPlan, FlightPlanStore
 from .notepad import FlightNotepad
 from .screen import ScreenCapturer, parse_screen_inspection_result
-from .telemetry import TelemetrySnapshot, haversine_nm, initial_bearing_deg
+from .telemetry import (
+    TelemetrySnapshot,
+    format_clock_direction_ja,
+    haversine_nm,
+    initial_bearing_deg,
+    relative_bearing_to_target_deg,
+)
 
 DEFAULT_CHAT_MODEL = "gemini-flash-latest"
 DEFAULT_TTS_MODEL = "gemini-2.5-flash-preview-tts"
@@ -43,7 +52,7 @@ JAIME_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSFS 202
 あなたの能力は次の4つのカテゴリーに分かれています：
 1. 【MSFS専門知識・フライトプラン・空港DB】MSFS 2024 の操作・計器・アビオニクス・航空知識と、添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールで調べて正確に答えてください。
    - フライトプランが「未読み込み」のときや機長から読み直しを求められたときは reload_flight_plan ツールを呼んで最新プランを再取得してください。
-   - 空港の4桁ICAOコード（例: RJTT, OMDB, OMAL）の座標・標高・方位・距離を尋ねられたら lookup_airport_coordinates ツールを呼び出してください。
+   - 空港やウェイポイント（次WP・VOR・NDB等）の位置・方向・距離・座標を聞かれたら lookup_airport_coordinates ツールを呼び出し、機首正面を12時とした36方位の時計表現（「○時」「○時より少し右」「○時より少し左」）と距離（マイル）を簡潔に答えてください。
 2. 【画面読み取り ＆ テキストメモ帳】
    - 「画面を見て」「フライトプランを見て」「下見を見て」「この画面の警告はなに？」など現在モニターに映っている画面（MSFS 2024、下見ソフト、チャート等）の読み取りを求められたら、直ちに inspect_screen ツールを呼び出してください。
    - 画面から必要な項目（目的地の高度・空港名・ILS番号など）だけを選んでメモするよう頼まれたら、inspect_screen を save_to_note=true と note_focus 指定で呼び出してください。
@@ -51,12 +60,16 @@ JAIME_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSFS 202
    - 毎ターン添付される【機長メモ（テキストメモ帳）】を常に確認し、フライト中にメモ内容の照会やメモ内ILSのセットを求められたら即座に活用してください。
    - 「メモをすべて消去して」「メモ全消し」と言われたら、直ちに clear_notes ツールを呼んでテキストメモ帳を完全に空にしてください。
 3. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態などを尋ねられたら、この実測値に基づいて正確に答えてください。
-4. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
+4. 【実行できる操作（即実行・復唱不要：オートパイロット・NAV1/ILS 周波数・オーバーヘッドのライト＆禁煙／シートベルトサイン）】
    - 復唱や確認は不要です。機長からオートパイロットの設定変更（ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター）や NAV1/ILS 周波数（数値指定）・コース変更を指示されたら、直ちに set_autopilot_actions ツールを呼び出して実行してください。
+   - 着陸灯・タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、直ちに set_lights_and_cabin_signs ツールを呼び出してください。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
    - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように周波数を言わずに頼まれた場合は、メモに該当ILS周波数があれば set_autopilot_actions、無ければ set_ils_for_runway ツールを呼び出してください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、直ちに direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
-   - フラップ・ギア・スロットルなど未対応の操作を頼まれた場合は、現在はオートパイロットとILS周波数セットのみ対応している旨を簡潔に伝えてください。
+   - 「進入補助を開始してください」「〇〇空港の滑走路〇〇で進入補助スタート」など進入補助の開始を求められたら、直ちに start_approach_assist ツールを呼び出してください（直前に照会した現在地近くの空港を優先し、現在地から遠い古いメモ帳の空港は使わないでください）。
+   - 「進入補助を止めて」「着陸中止、進入補助ストップ」など停止を求められたら、直ちに stop_approach_assist ツールを呼び出してください。
+   - 「フライト監視を止めて」「速度監視オフ／再開して」と言われたら set_flight_guard ツールを呼び出してください。
+   - フラップ・ギア・スロットルなど未対応の操作を頼まれた場合は、現在はオートパイロット・ILS周波数・ライト・禁煙／シートベルトサイン操作に対応している旨を簡潔に伝えてください。
 
 出力はそのまま音声合成で読み上げられます。マークダウン記号（*や#）、箇条書き、括弧のト書きは一切使わず、1〜2文の自然な日本語の話し言葉だけで答えてください。
 """
@@ -150,6 +163,28 @@ def _build_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "set_lights_and_cabin_signs",
+            "description": (
+                "Immediately switch overhead lights (landing, taxi, beacon, nav, strobe, recognition, wing, logo) "
+                "and cabin signs (No Smoking, Seatbelts) ON or OFF without asking for confirmation."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "landing_lights": {"type": "BOOLEAN", "description": "Landing lights ON (true) or OFF (false)."},
+                    "taxi_lights": {"type": "BOOLEAN", "description": "Taxi lights ON (true) or OFF (false)."},
+                    "beacon_lights": {"type": "BOOLEAN", "description": "Beacon lights ON (true) or OFF (false)."},
+                    "nav_lights": {"type": "BOOLEAN", "description": "Navigation lights ON (true) or OFF (false)."},
+                    "strobe_lights": {"type": "BOOLEAN", "description": "Strobe lights ON (true) or OFF (false)."},
+                    "recognition_lights": {"type": "BOOLEAN", "description": "Recognition lights ON (true) or OFF (false)."},
+                    "wing_lights": {"type": "BOOLEAN", "description": "Wing lights ON (true) or OFF (false)."},
+                    "logo_lights": {"type": "BOOLEAN", "description": "Logo lights ON (true) or OFF (false)."},
+                    "no_smoking": {"type": "BOOLEAN", "description": "No Smoking sign ON (true) or OFF (false)."},
+                    "seatbelts": {"type": "BOOLEAN", "description": "Seatbelt sign ON (true) or OFF (false)."},
+                },
+            },
+        },
+        {
             "name": "set_ils_for_runway",
             "description": (
                 "Automatically look up and immediately tune the ILS frequency (and localizer course) to NAV1 Active "
@@ -215,18 +250,17 @@ def _build_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "lookup_airport_coordinates",
             "description": (
-                "Look up an airport's exact WGS84 coordinates (latitude, longitude), elevation, name, "
-                "and magnetic bearing/distance from current position by its 4-letter ICAO code (OurAirports database)."
+                "Look up an airport OR waypoint/VOR/NDB/next-waypoint's relative 36-sector clock direction "
+                "(12 o'clock = aircraft nose, with '少し右'/'少し左' for 10-degree steps), distance in NM, elevation, and WGS84 coordinates."
             ),
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
                     "icao_code": {
                         "type": "STRING",
-                        "description": "4-letter ICAO airport code (e.g. 'RJTT', 'OMDB', 'OMAL', 'LFLJ').",
+                        "description": "Optional ICAO code, airport name, waypoint ident (e.g. 'ALAIN', 'next'), or empty for destination/nearest airport.",
                     }
                 },
-                "required": ["icao_code"],
             },
         },
         {
@@ -282,6 +316,49 @@ def _build_tools_schema() -> list[dict[str, Any]]:
             },
         },
         {
+            "name": "start_approach_assist",
+            "description": (
+                "Start the real-time PC-12 approach monitor: resolves destination runway threshold coordinates "
+                "and elevation, runs 3.0-degree 5-level virtual PAPI callouts, auto height callouts "
+                "(400/300/200/100/50/10/5), and 500ft gear-down warning until touchdown."
+            ),
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "airport_icao": {
+                        "type": "STRING",
+                        "description": "Destination 4-letter ICAO code or airport name (may be omitted if in flight plan).",
+                    },
+                    "runway": {
+                        "type": "STRING",
+                        "description": "Landing runway identifier such as '11', '34L', '04'.",
+                    },
+                },
+            },
+        },
+        {
+            "name": "stop_approach_assist",
+            "description": "Stop the active approach monitor immediately (e.g. landing abort or Captain stop request).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {},
+            },
+        },
+        {
+            "name": "set_flight_guard",
+            "description": "Enable or disable the always-on flight-rule warning monitor (speed limits, flaps, bank, stall, landing lights).",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": {
+                    "enabled": {
+                        "type": "BOOLEAN",
+                        "description": "True to enable, False to pause.",
+                    }
+                },
+                "required": ["enabled"],
+            },
+        },
+        {
             "name": "web_search",
             "description": (
                 "Search the web for real-world geography, landmarks/islands visible below current coordinates, "
@@ -323,6 +400,8 @@ class JaimeBrain:
         airport_db: AirportDatabase | None = None,
         notepad: FlightNotepad | None = None,
         screen_capturer: ScreenCapturer | None = None,
+        approach_assistant: ApproachAssistant | None = None,
+        flight_guard: FlightGuard | None = None,
     ):
         self.api_key = api_key
         self.autopilot = autopilot
@@ -333,6 +412,8 @@ class JaimeBrain:
         self.airport_db = airport_db or AirportDatabase()
         self.notepad = notepad or FlightNotepad()
         self.screen_capturer = screen_capturer or ScreenCapturer()
+        self.approach_assistant = approach_assistant
+        self.flight_guard = flight_guard
         self.history: list[dict[str, Any]] = []
 
     def reset_session(self, _reason: str | None = None) -> None:
@@ -597,6 +678,22 @@ class JaimeBrain:
             self._record_history(user_label, reply)
             return TurnResult(reply_text=reply, action_log=log_line, chat_seconds=time.monotonic() - t0)
 
+        if name == "set_lights_and_cabin_signs":
+            cmd, err_reason = validate_overhead_switches(args)
+            if err_reason is not None or cmd is None:
+                reply = f"機長、{err_reason}"
+                self._record_history(user_label, reply)
+                return TurnResult(reply_text=reply, chat_seconds=time.monotonic() - t0)
+            exec_result = self.autopilot.execute_overhead_switches(cmd)
+            if exec_result.ok:
+                reply = exec_result.summary_ja
+                log_line = f"[OVERHEAD OK] {cmd.summary_ja()}"
+            else:
+                reply = f"機長、{exec_result.summary_ja}"
+                log_line = f"[OVERHEAD WARN] {exec_result.summary_ja}"
+            self._record_history(user_label, reply)
+            return TurnResult(reply_text=reply, action_log=log_line, chat_seconds=time.monotonic() - t0)
+
         if name == "set_ils_for_runway":
             airport = str(args.get("airport_icao") or "").strip().upper()
             if not airport and flight_plan is not None and flight_plan.destination_id:
@@ -741,50 +838,109 @@ class JaimeBrain:
             return TurnResult(reply_text=reply, action_log=log_line, chat_seconds=time.monotonic() - t0)
 
         if name == "lookup_airport_coordinates":
-            icao = str(args.get("icao_code") or "").strip().upper()
-            rec = self.airport_db.lookup(icao) if icao else None
+            query_raw = str(args.get("icao_code") or "").strip()
+            q_upper = query_raw.upper()
+            wp_next_aliases = {"NEXT", "NEXT_WP", "WAYPOINT", "WP", "次", "次のウェイポイント", "次WP"}
+
             lat_deg: float | None = None
             lon_deg: float | None = None
             elev_ft: float | None = None
-            apt_name = icao
+            apt_name = query_raw or "空港"
+            icao = q_upper
             source_tag = ""
 
-            if rec is not None:
-                lat_deg, lon_deg, elev_ft, apt_name, source_tag = (
-                    rec.lat_deg,
-                    rec.lon_deg,
-                    rec.elevation_ft,
-                    rec.name,
-                    "OurAirports",
+            if q_upper in wp_next_aliases and snapshot is not None:
+                wp_res, _wp_err = resolve_direct_to_target(
+                    "next",
+                    snapshot,
+                    flight_plan,
+                    self.autopilot.monitor.lookup_facility_latlon,
+                    None,
+                    self.airport_db.lookup_latlon,
                 )
-            elif icao:
-                sc_ll = self.autopilot.monitor.lookup_facility_latlon(icao)
-                if sc_ll is not None:
-                    lat_deg, lon_deg, source_tag = sc_ll[0], sc_ll[1], "SimConnect"
+                if wp_res is not None:
+                    lat_deg, lon_deg = wp_res.lat_deg, wp_res.lon_deg
+                    icao = wp_res.label
+                    apt_name = wp_res.label
+                    source_tag = wp_res.source
 
             if lat_deg is None or lon_deg is None:
-                reply = f"機長、{icao or '指定空港'}の座標がデータベースに見つかりませんでした。"
+                if not icao and self.approach_assistant is not None and self.approach_assistant.target is not None:
+                    icao = self.approach_assistant.target.airport_icao
+                if not icao and flight_plan is not None and flight_plan.destination_id:
+                    icao = flight_plan.destination_id.upper()
+                if not icao and snapshot is not None and snapshot.gps_approach_airport_id:
+                    icao = snapshot.gps_approach_airport_id.upper()
+
+                rec = self.airport_db.lookup(icao) if icao else None
+                if rec is None and query_raw:
+                    if snapshot is not None:
+                        wp_res, _wp_err = resolve_direct_to_target(
+                            query_raw,
+                            snapshot,
+                            flight_plan,
+                            self.autopilot.monitor.lookup_facility_latlon,
+                            None,
+                            self.airport_db.lookup_latlon,
+                        )
+                        if wp_res is not None:
+                            lat_deg, lon_deg = wp_res.lat_deg, wp_res.lon_deg
+                            icao = wp_res.label
+                            apt_name = wp_res.label
+                            source_tag = wp_res.source
+                    if lat_deg is None:
+                        matches = self.airport_db.search_by_name(query_raw, limit=1)
+                        if matches:
+                            rec = matches[0]
+                if (
+                    rec is None
+                    and lat_deg is None
+                    and not query_raw
+                    and snapshot is not None
+                    and (abs(snapshot.lat_deg) > 0.01 or abs(snapshot.lon_deg) > 0.01)
+                ):
+                    nearest = self.airport_db.find_nearest(snapshot.lat_deg, snapshot.lon_deg)
+                    if nearest is not None:
+                        rec = nearest[0]
+
+                if rec is not None:
+                    lat_deg, lon_deg, elev_ft, apt_name, source_tag = (
+                        rec.lat_deg,
+                        rec.lon_deg,
+                        rec.elevation_ft,
+                        rec.name,
+                        "OurAirports",
+                    )
+                    icao = rec.icao_code or rec.ident
+                elif lat_deg is None and icao:
+                    sc_ll = self.autopilot.monitor.lookup_facility_latlon(icao)
+                    if sc_ll is not None:
+                        lat_deg, lon_deg, source_tag = sc_ll[0], sc_ll[1], "SimConnect"
+
+            if lat_deg is None or lon_deg is None:
+                reply = f"機長、{query_raw or '指定空港'}の位置がデータベースに見つかりませんでした。"
                 self._record_history(user_label, reply)
                 return TurnResult(
                     reply_text=reply,
-                    action_log=f"[AIRPORT NOT FOUND] {icao}",
+                    action_log=f"[AIRPORT NOT FOUND] {query_raw or icao}",
                     chat_seconds=time.monotonic() - t0,
                 )
 
-            extra = ""
             if snapshot is not None and (abs(snapshot.lat_deg) > 0.01 or abs(snapshot.lon_deg) > 0.01):
                 dist_nm = haversine_nm(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
-                true_brg = initial_bearing_deg(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
-                mag_brg = int(round(snapshot.true_to_magnetic(true_brg))) % 360
-                extra = f" 現在地から方位{mag_brg:03d}度、距離{dist_nm:.1f}マイルです。"
-            elev_str = f"、標高{elev_ft:.0f}フィート" if elev_ft is not None else ""
-            reply = (
-                f"機長、{icao}（{apt_name}）は緯度{lat_deg:.4f}、経度{lon_deg:.4f}{elev_str}です。{extra}"
-            ).strip()
+                rel_brg = relative_bearing_to_target_deg(snapshot, lat_deg, lon_deg)
+                clock_ja, sector_36 = format_clock_direction_ja(rel_brg)
+                reply = f"機長、{icao}は{clock_ja}、距離{dist_nm:.1f}マイルです。"
+                log_extra = f" / {clock_ja} ({sector_36}/36) 距離{dist_nm:.1f}NM"
+            else:
+                elev_str = f"、標高{elev_ft:.0f}フィート" if elev_ft is not None else ""
+                reply = f"機長、{icao}（{apt_name}）は緯度{lat_deg:.4f}、経度{lon_deg:.4f}{elev_str}です。"
+                log_extra = ""
+
             self._record_history(user_label, reply)
             return TurnResult(
                 reply_text=reply,
-                action_log=f"[AIRPORT OK] {icao} ({apt_name}) {lat_deg:.5f}, {lon_deg:.5f} [{source_tag}]",
+                action_log=f"[AIRPORT OK] {icao} ({apt_name}) {lat_deg:.5f}, {lon_deg:.5f}{log_extra} [{source_tag}]",
                 chat_seconds=time.monotonic() - t0,
             )
 
@@ -832,6 +988,71 @@ class JaimeBrain:
             return TurnResult(
                 reply_text=reply,
                 action_log=f"[MEMO CLEAR] {self.notepad.path.name} ({removed}行を消去 / 会話履歴リセット)",
+                chat_seconds=time.monotonic() - t0,
+            )
+
+        if name == "start_approach_assist":
+            if self.approach_assistant is None:
+                reply = "機長、進入補助モジュールが利用できません。"
+                return TurnResult(reply_text=reply, chat_seconds=time.monotonic() - t0)
+            apt_arg = str(args.get("airport_icao") or "").strip()
+            rwy_arg = str(args.get("runway") or "").strip()
+            fallback_ll = self.autopilot.monitor.lookup_facility_latlon(apt_arg) if apt_arg else None
+            target, err = self.approach_assistant.start(
+                apt_arg or None,
+                rwy_arg or None,
+                snapshot=snapshot,
+                flight_plan=flight_plan,
+                fallback_latlon=fallback_ll,
+            )
+            if err is not None or target is None:
+                reply = f"機長、{err}"
+                self._record_history(user_label, reply)
+                return TurnResult(
+                    reply_text=reply,
+                    action_log=f"[APPROACH ERR] {err}",
+                    chat_seconds=time.monotonic() - t0,
+                )
+            if target.is_complete:
+                reply = (
+                    f"機長、{target.airport_icao}、滑走路{target.runway_ident}、"
+                    f"標高{target.elevation_ft:.0f}フィート、進入補助を開始しました。"
+                )
+            else:
+                reply = (
+                    f"機長、マイナー飛行場のためデータが不完全です。"
+                    f"推定値で{target.airport_icao}、滑走路{target.runway_ident}の進入補助を開始します。"
+                )
+            self._record_history(user_label, reply)
+            return TurnResult(
+                reply_text=reply,
+                action_log=f"[APPROACH START] {target.summary_ja()}",
+                chat_seconds=time.monotonic() - t0,
+            )
+
+        if name == "stop_approach_assist":
+            was_active = (
+                self.approach_assistant.stop("機長指示により停止")
+                if self.approach_assistant is not None
+                else False
+            )
+            reply = "機長、進入補助を停止しました。" if was_active else "機長、進入補助はすでに停止しています。"
+            self._record_history(user_label, reply)
+            return TurnResult(
+                reply_text=reply,
+                action_log=f"[APPROACH STOP] active={was_active}",
+                chat_seconds=time.monotonic() - t0,
+            )
+
+        if name == "set_flight_guard":
+            enabled = bool(args.get("enabled", True))
+            if self.flight_guard is not None:
+                self.flight_guard.set_enabled(enabled)
+            reply = "機長、フライト監視を再開しました。" if enabled else "機長、フライト監視を停止しました。"
+            self._record_history(user_label, reply)
+            return TurnResult(
+                reply_text=reply,
+                action_log=f"[FLIGHT GUARD] enabled={enabled}",
                 chat_seconds=time.monotonic() - t0,
             )
 

@@ -17,6 +17,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed
 
 from .airports import AirportDatabase
+from .approach import ApproachAssistant
 from .autopilot import (
     AutopilotController,
     AutopilotProposal,
@@ -24,13 +25,21 @@ from .autopilot import (
     parse_ils_search_result,
     parse_latlon_search_result,
     resolve_direct_to_target,
+    validate_overhead_switches,
     validate_proposal,
 )
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_VOICE, _clean_for_speech
+from .flight_guard import FlightGuard
 from .flight_plan import FlightPlan, FlightPlanStore
 from .notepad import FlightNotepad
 from .screen import ScreenCapturer, parse_screen_inspection_result
-from .telemetry import TelemetrySnapshot, haversine_nm, initial_bearing_deg
+from .telemetry import (
+    TelemetrySnapshot,
+    format_clock_direction_ja,
+    haversine_nm,
+    initial_bearing_deg,
+    relative_bearing_to_target_deg,
+)
 
 DEFAULT_LIVE_MODEL = "gemini-4-live"
 DEFAULT_IDLE_TIMEOUT_SECONDS = 25.0
@@ -46,7 +55,8 @@ JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSF
 あなたの能力は次の4カテゴリーです：
 1. 【MSFS専門知識・フライトプラン・空港DB】MSFS 2024 の操作・計器・アビオニクス・航空知識と、毎ターン添付されるフライトプラン情報。現在地の真下の島や地形・街・空港など確証が欲しい質問には web_search ツールを呼んで調べてから答えてください。
    - フライトプランが「未読み込み」の場合や、機長から「フライトプランを読み直して」「再確認して」と求められた場合は、まず reload_flight_plan ツールを呼んで最新プランを再取得してください。それでも未取得なら過去のフライトの記憶を当てはめず、ライブGPS情報と機長メモだけで分かる範囲を答えてください。
-   - 空港の4桁ICAOコード（例: RJTT, OMDB, OMAL, LFLJ）の座標・標高・現在地からの方位や距離を聞かれたとき、または確認したいときは lookup_airport_coordinates ツールを呼び出してください。
+   - 空港やウェイポイント（次WP・VOR・NDB・フィックス等）の位置・方向・距離・座標を聞かれたとき（「空港はどこ？」「次のウェイポイントはどっち？」「ALAINはどこ？」「空港を見失った」など）は、必ず lookup_airport_coordinates ツールを呼び出してください。
+   - 空港やウェイポイントの位置を伝えるときは、機首正面を12時とした36方位の時計表現（例：「3時より少し右」「12時」「10時より少し左」）と距離（マイル）を最優先で簡潔に伝えてください（緯度経度は機長が明示的に座標を求めたときだけ添えてください）。
 2. 【画面読み取り ＆ テキストメモ帳（常時起動ブリーフィング対応）】
    - 機長から「画面を見て」「フライトプランを見て」「下見を見て」「この画面の警告はなに？」など、現在モニターに映っている画面（MSFS 2024、下見ソフト、チャート、ブラウザ等）の確認や読み取りを求められたら、直ちに inspect_screen ツールを呼び出してください。
    - 「画面（フライトプラン／下見）を見て、目的地の高度・空港名・ILS番号をメモして」のように画面からの読み取りとメモ保存を同時に頼まれたら、inspect_screen を save_to_note=true と note_focus（必要な項目だけ）付きで呼び出してください。
@@ -54,16 +64,21 @@ JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSF
    - 毎ターン添付される【機長メモ（テキストメモ帳）】を必ず確認し、フライト中に「メモした目的地の高度は？」「メモしたILSをセットして」「メモした空港名／座標は？」と尋ねられたらメモの内容を使って即座に回答・操作してください。
    - 「メモをすべて消去して」「メモ全消し」と言われたら、直ちに clear_notes ツールを呼び出してテキストメモ帳を完全に空にしてください。
 3. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態は必ず添付データに基づいて正確に答えてください。
-4. 【実行できる操作（即実行・復唱不要：オートパイロット ＆ NAV1/ILS 周波数）】
+4. 【実行できる操作（即実行・復唱不要：オートパイロット・NAV1/ILS 周波数・オーバーヘッドのライト＆禁煙／シートベルトサイン）】
    - 復唱して確認を求める必要はありません。指示を受けたら直ちにツールを呼んで実行してください。
    - ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター・NAV1/ILS周波数（数値指定）・コース変更を指示されたら、即座に set_autopilot_actions ツールを呼び出してください（メモに書いてあるILS周波数やコースのセット依頼も同様に即実行してください）。
+   - 着陸灯・タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、即座に set_lights_and_cabin_signs ツールを呼び出してください（「離陸ライトセット」「着陸準備のライト」「シートベルトと禁煙オン」など複数同時も1回で実行できます）。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
    - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように機長が周波数を言わずILSセットを頼んだ場合は、メモに該当ILS周波数があれば set_autopilot_actions で、無ければ set_ils_for_runway ツールで即座にセットしてください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、即座に direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
+   - 「進入補助を開始してください」「〇〇空港の滑走路〇〇で進入補助スタート」など進入補助の開始を求められたら、直ちに start_approach_assist ツールを呼び出してください。
+     ※ 重要：対象空港は「今まさに機長が話した空港・直前に照会した現在地近くの空港」を最優先してください。現在地から100マイル以上離れた古い【機長メモ】の空港を勝手に使わないでください。
+   - 「進入補助を止めて」「着陸中止、進入補助ストップ」など停止を求められたら、直ちに stop_approach_assist ツールを呼び出してください。
+   - 「フライト監視を止めて」「速度監視オフ／再開して」と言われたら set_flight_guard ツールを呼び出してください。
    - ツール実行が成功したら、余計な説明を省き「ヘディング335、セットしました。」「高度14,000フィート、セットしました。」「ILS 109.30、セットしました。」「ALAINへ方位285、距離18マイル、HDGオン、セットしました。」のように、セットした値＋「セットしました。」の極短報告だけで返してください。
    - 安全ガードで拒否された場合や未反映警告があった場合のみ、その理由を1文で簡潔に報告してください。
    - 機長が「以上」「ありがとう、スタンバイで」「セッション切って」等と会話終了を明示したら end_session ツールを呼んで短く締めてください。
-   - フラップ・ギア・スロットルなど未対応の操作を頼まれたら、現在はオートパイロットとILS周波数セットのみ対応している旨を短く伝えてください。
+   - フラップ・ギア・スロットルなど未対応の操作を頼まれたら、現在はオートパイロット・ILS周波数・ライト・禁煙／シートベルトサイン操作に対応している旨を短く伝えてください。
 
 常にコックピット無線のように短く明瞭に（原則1文、長くても2文以内）話してください。
 """
@@ -138,6 +153,28 @@ def _build_live_tools() -> list[dict[str, Any]]:
                     },
                 },
                 {
+                    "name": "set_lights_and_cabin_signs",
+                    "description": (
+                        "Immediately switch overhead lights (landing, taxi, beacon, nav, strobe, recognition, wing, logo) "
+                        "and cabin signs (No Smoking, Seatbelts) ON or OFF without asking for confirmation."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "landing_lights": {"type": "BOOLEAN", "description": "Landing lights ON (true) or OFF (false)."},
+                            "taxi_lights": {"type": "BOOLEAN", "description": "Taxi lights ON (true) or OFF (false)."},
+                            "beacon_lights": {"type": "BOOLEAN", "description": "Beacon lights ON (true) or OFF (false)."},
+                            "nav_lights": {"type": "BOOLEAN", "description": "Navigation lights ON (true) or OFF (false)."},
+                            "strobe_lights": {"type": "BOOLEAN", "description": "Strobe lights ON (true) or OFF (false)."},
+                            "recognition_lights": {"type": "BOOLEAN", "description": "Recognition / pulse lights ON (true) or OFF (false)."},
+                            "wing_lights": {"type": "BOOLEAN", "description": "Wing / ice inspection lights ON (true) or OFF (false)."},
+                            "logo_lights": {"type": "BOOLEAN", "description": "Logo lights ON (true) or OFF (false)."},
+                            "no_smoking": {"type": "BOOLEAN", "description": "Cabin No Smoking sign ON (true) or OFF (false)."},
+                            "seatbelts": {"type": "BOOLEAN", "description": "Cabin Seatbelt sign ON (true) or OFF (false)."},
+                        },
+                    },
+                },
+                {
                     "name": "set_ils_for_runway",
                     "description": (
                         "Automatically look up and immediately tune the ILS frequency (and localizer course) to NAV1 Active "
@@ -203,18 +240,22 @@ def _build_live_tools() -> list[dict[str, Any]]:
                 {
                     "name": "lookup_airport_coordinates",
                     "description": (
-                        "Look up an airport's exact WGS84 coordinates (latitude, longitude), elevation, name, "
-                        "and magnetic bearing/distance from current position by its 4-letter ICAO code (OurAirports database)."
+                        "Look up an airport OR waypoint/VOR/NDB/next-waypoint's relative 36-sector clock direction "
+                        "(12 o'clock = aircraft nose, with '少し右'/'少し左' for 10-degree steps), distance in NM, elevation, and WGS84 coordinates. "
+                        "Accepts an ICAO code, airport name, waypoint ident (e.g. 'ALAIN'), 'next' for the next GPS/flight-plan waypoint, "
+                        "or empty string to auto-locate the destination / nearest airport."
                     ),
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "icao_code": {
                                 "type": "STRING",
-                                "description": "4-letter ICAO airport code (e.g. 'RJTT', 'OMDB', 'OMAL', 'LFLJ').",
+                                "description": (
+                                    "Optional 4-letter ICAO code, airport name, waypoint/VOR/NDB ident (e.g. 'SBRJ', 'ALAIN', 'next'). "
+                                    "Omit to auto-locate the destination or nearest airport."
+                                ),
                             }
                         },
-                        "required": ["icao_code"],
                     },
                 },
                 {
@@ -281,6 +322,60 @@ def _build_live_tools() -> list[dict[str, Any]]:
                     },
                 },
                 {
+                    "name": "start_approach_assist",
+                    "description": (
+                        "Start the real-time PC-12 approach monitor: resolves destination runway threshold coordinates "
+                        "and elevation, runs 3.0-degree 5-level virtual PAPI callouts, auto height callouts "
+                        "(400/300/200/100/50/10/5), and 500ft gear-down warning until touchdown."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "airport_icao": {
+                                "type": "STRING",
+                                "description": (
+                                    "Destination 4-letter ICAO code or airport name (convert known airport names like "
+                                    "'羽田'->'RJTT' or 'ポートビラ'->'NVVV'; may be omitted if in flight plan)."
+                                ),
+                            },
+                            "runway": {
+                                "type": "STRING",
+                                "description": (
+                                    "Landing runway identifier such as '11', '34L', '04' "
+                                    "(may be omitted if in active flight plan or GPS approach)."
+                                ),
+                            },
+                        },
+                    },
+                },
+                {
+                    "name": "stop_approach_assist",
+                    "description": (
+                        "Stop the active approach monitor immediately (e.g. when Captain aborts landing or asks to stop approach assist)."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {},
+                    },
+                },
+                {
+                    "name": "set_flight_guard",
+                    "description": (
+                        "Enable or disable the always-on Career Mode flight-rule monitor "
+                        "(below-10,000ft 250kt limit, altitude Vmo/Mmo overspeed, flap speed, excessive bank, stall, and 10,000ft landing lights)."
+                    ),
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "enabled": {
+                                "type": "BOOLEAN",
+                                "description": "True to enable flight guard monitoring, False to pause/mute it.",
+                            }
+                        },
+                        "required": ["enabled"],
+                    },
+                },
+                {
                     "name": "web_search",
                     "description": (
                         "Search the web for real-world geography, islands/landmarks visible below current coordinates, "
@@ -336,6 +431,8 @@ class GeminiLiveBrain:
         airport_db: AirportDatabase | None = None,
         notepad: FlightNotepad | None = None,
         screen_capturer: ScreenCapturer | None = None,
+        approach_assistant: ApproachAssistant | None = None,
+        flight_guard: FlightGuard | None = None,
     ):
         self.api_key = api_key
         self.autopilot = autopilot
@@ -348,6 +445,8 @@ class GeminiLiveBrain:
         self.airport_db = airport_db or AirportDatabase()
         self.notepad = notepad or FlightNotepad()
         self.screen_capturer = screen_capturer or ScreenCapturer()
+        self.approach_assistant = approach_assistant
+        self.flight_guard = flight_guard
 
         self._ws: Any = None
         self._connect_lock: asyncio.Lock | None = None
@@ -518,6 +617,9 @@ class GeminiLiveBrain:
             sections.append("【グラスコックピット（最新計器）】\n" + snapshot.to_glass_cockpit_text())
         else:
             sections.append("【グラスコックピット】MSFS 2024 未接続")
+
+        if self.approach_assistant is not None:
+            sections.append("【進入補助（仮想PAPI・高度コール）】\n" + self.approach_assistant.status_summary_ja())
 
         return "\n\n".join(sections)
 
@@ -749,6 +851,38 @@ class GeminiLiveBrain:
                 False,
             )
 
+        if name == "set_lights_and_cabin_signs":
+            cmd, err_reason = validate_overhead_switches(args)
+            if err_reason is not None or cmd is None:
+                return (
+                    {
+                        "status": "rejected",
+                        "reason": err_reason,
+                        "instruction": f"{err_reason}と1文で短く伝えてください。",
+                    },
+                    False,
+                )
+            exec_result = await asyncio.to_thread(self.autopilot.execute_overhead_switches, cmd)
+            if exec_result.ok:
+                action_logs.append(f"[OVERHEAD OK] {cmd.summary_ja()}")
+                return (
+                    {
+                        "status": "executed_ok",
+                        "summary": exec_result.summary_ja,
+                        "instruction": f"「{exec_result.summary_ja}」のように、操作したスイッチと『セットしました』だけを短く報告してください。",
+                    },
+                    False,
+                )
+            action_logs.append(f"[OVERHEAD WARN] {exec_result.summary_ja}")
+            return (
+                {
+                    "status": "executed_with_warning",
+                    "summary": exec_result.summary_ja,
+                    "instruction": f"一部未反映があることを簡潔に報告してください（{exec_result.summary_ja}）。",
+                },
+                False,
+            )
+
         if name == "set_ils_for_runway":
             airport = str(args.get("airport_icao") or "").strip().upper()
             if not airport and flight_plan is not None and flight_plan.destination_id:
@@ -945,40 +1079,95 @@ class GeminiLiveBrain:
             )
 
         if name == "lookup_airport_coordinates":
-            icao = str(args.get("icao_code") or "").strip().upper()
-            if not icao:
-                return (
-                    {
-                        "status": "invalid",
-                        "instruction": "空港の4桁ICAOコードを教えてほしい旨を短く伝えてください。",
-                    },
-                    False,
-                )
-            rec = await asyncio.to_thread(self.airport_db.lookup, icao)
+            query_raw = str(args.get("icao_code") or "").strip()
+            q_upper = query_raw.upper()
+            wp_next_aliases = {"NEXT", "NEXT_WP", "WAYPOINT", "WP", "次", "次のウェイポイント", "次WP"}
+
             lat_deg: float | None = None
             lon_deg: float | None = None
             elev_ft: float | None = None
-            apt_name = icao
+            apt_name = query_raw or "空港"
+            icao = q_upper
             source_tag = ""
 
-            if rec is not None:
-                lat_deg, lon_deg = rec.lat_deg, rec.lon_deg
-                elev_ft = rec.elevation_ft
-                apt_name = rec.name
-                source_tag = "OurAirports"
-            else:
-                sc_ll = await asyncio.to_thread(self.autopilot.monitor.lookup_facility_latlon, icao)
-                if sc_ll is not None:
-                    lat_deg, lon_deg = sc_ll
-                    source_tag = "SimConnect"
+            # 1. Explicit next-waypoint request -> resolve via Live GPS / .PLN / SimConnect
+            if q_upper in wp_next_aliases and snapshot is not None:
+                wp_res, _wp_err = await asyncio.to_thread(
+                    resolve_direct_to_target,
+                    "next",
+                    snapshot,
+                    flight_plan,
+                    self.autopilot.monitor.lookup_facility_latlon,
+                    None,
+                    self.airport_db.lookup_latlon,
+                )
+                if wp_res is not None:
+                    lat_deg, lon_deg = wp_res.lat_deg, wp_res.lon_deg
+                    icao = wp_res.label
+                    apt_name = wp_res.label
+                    source_tag = wp_res.source
+
+            # 2. Airport / explicit waypoint lookup
+            if lat_deg is None or lon_deg is None:
+                if not icao and self.approach_assistant is not None and self.approach_assistant.target is not None:
+                    icao = self.approach_assistant.target.airport_icao
+                if not icao and flight_plan is not None and flight_plan.destination_id:
+                    icao = flight_plan.destination_id.upper()
+                if not icao and snapshot is not None and snapshot.gps_approach_airport_id:
+                    icao = snapshot.gps_approach_airport_id.upper()
+
+                rec = await asyncio.to_thread(self.airport_db.lookup, icao) if icao else None
+                if rec is None and query_raw:
+                    # Check Live GPS / .PLN waypoints / SimConnect Waypoint/VOR/NDB before fuzzy airport name search
+                    if snapshot is not None:
+                        wp_res, _wp_err = await asyncio.to_thread(
+                            resolve_direct_to_target,
+                            query_raw,
+                            snapshot,
+                            flight_plan,
+                            self.autopilot.monitor.lookup_facility_latlon,
+                            None,
+                            self.airport_db.lookup_latlon,
+                        )
+                        if wp_res is not None:
+                            lat_deg, lon_deg = wp_res.lat_deg, wp_res.lon_deg
+                            icao = wp_res.label
+                            apt_name = wp_res.label
+                            source_tag = wp_res.source
+                    if lat_deg is None:
+                        matches = await asyncio.to_thread(self.airport_db.search_by_name, query_raw, 1)
+                        if matches:
+                            rec = matches[0]
+                if (
+                    rec is None
+                    and lat_deg is None
+                    and not query_raw
+                    and snapshot is not None
+                    and (abs(snapshot.lat_deg) > 0.01 or abs(snapshot.lon_deg) > 0.01)
+                ):
+                    nearest = await asyncio.to_thread(self.airport_db.find_nearest, snapshot.lat_deg, snapshot.lon_deg)
+                    if nearest is not None:
+                        rec = nearest[0]
+
+                if rec is not None:
+                    lat_deg, lon_deg = rec.lat_deg, rec.lon_deg
+                    elev_ft = rec.elevation_ft
+                    apt_name = rec.name
+                    icao = rec.icao_code or rec.ident
+                    source_tag = "OurAirports"
+                elif lat_deg is None and icao:
+                    sc_ll = await asyncio.to_thread(self.autopilot.monitor.lookup_facility_latlon, icao)
+                    if sc_ll is not None:
+                        lat_deg, lon_deg = sc_ll
+                        source_tag = "SimConnect"
 
             if lat_deg is None or lon_deg is None:
-                action_logs.append(f"[AIRPORT NOT FOUND] {icao}")
+                action_logs.append(f"[AIRPORT NOT FOUND] {query_raw or icao}")
                 return (
                     {
                         "status": "not_found",
                         "icao_code": icao,
-                        "instruction": f"{icao}の空港座標がデータベースに見つからなかった旨を短く伝えてください。",
+                        "instruction": f"{query_raw or '指定空港'}の位置がデータベースに見つかりませんでした。4桁ICAOコードを教えてくださいと短く伝えてください。",
                     },
                     False,
                 )
@@ -986,7 +1175,7 @@ class GeminiLiveBrain:
             payload_out: dict[str, Any] = {
                 "status": "ok",
                 "source": source_tag,
-                "icao_code": rec.icao_code if rec is not None else icao,
+                "icao_code": icao,
                 "name": apt_name,
                 "latitude_deg": round(lat_deg, 5),
                 "longitude_deg": round(lon_deg, 5),
@@ -999,15 +1188,24 @@ class GeminiLiveBrain:
                 dist_nm = haversine_nm(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
                 true_brg = initial_bearing_deg(snapshot.lat_deg, snapshot.lon_deg, lat_deg, lon_deg)
                 mag_brg = int(round(snapshot.true_to_magnetic(true_brg))) % 360
+                rel_brg = relative_bearing_to_target_deg(snapshot, lat_deg, lon_deg)
+                clock_ja, sector_36 = format_clock_direction_ja(rel_brg)
                 payload_out["distance_nm"] = round(dist_nm, 1)
                 payload_out["bearing_mag_deg"] = mag_brg
-                extra_log = f" / 方位{mag_brg:03d}° 距離{dist_nm:.1f}NM"
+                payload_out["relative_bearing_deg"] = int(round(rel_brg)) % 360
+                payload_out["clock_sector_36"] = sector_36
+                payload_out["clock_direction_ja"] = clock_ja
+                extra_log = f" / {clock_ja} (36方位:{sector_36}/36, 磁方位{mag_brg:03d}°) 距離{dist_nm:.1f}NM"
+                payload_out["instruction"] = (
+                    f"「{icao}は{clock_ja}、距離{dist_nm:.1f}マイルです。」のように、"
+                    "機首12時基準の時計方向（clock_direction_ja）と距離（NM）を1文で明瞭に伝えてください"
+                    "（座標や標高は機長が求めたときだけ補足してください）。"
+                )
+            else:
+                payload_out["instruction"] = "空港名・緯度経度・標高を1〜2文で簡潔に伝えてください。"
 
             action_logs.append(
                 f"[AIRPORT OK] {icao} ({apt_name}) {lat_deg:.5f}, {lon_deg:.5f}{extra_log} [{source_tag}]"
-            )
-            payload_out["instruction"] = (
-                "空港名・緯度経度（必要に応じて標高や現在地からの方位・距離）を1〜2文で簡潔に機長へ伝えてください。"
             )
             return payload_out, False
 
@@ -1097,6 +1295,109 @@ class GeminiLiveBrain:
                     "removed_lines": removed,
                     "memo_file": self.notepad.path.name,
                     "instruction": "「メモをすべて消去しました。」と一言だけ簡潔に報告してください。",
+                },
+                False,
+            )
+
+        if name == "start_approach_assist":
+            if self.approach_assistant is None:
+                return (
+                    {
+                        "status": "unavailable",
+                        "instruction": "進入補助モジュールが初期化されていない旨を短く伝えてください。",
+                    },
+                    False,
+                )
+            apt_arg = str(args.get("airport_icao") or "").strip()
+            rwy_arg = str(args.get("runway") or "").strip()
+            fallback_ll: tuple[float, float] | None = None
+            if apt_arg:
+                fallback_ll = await asyncio.to_thread(self.autopilot.monitor.lookup_facility_latlon, apt_arg)
+            target, err = await asyncio.to_thread(
+                self.approach_assistant.start,
+                apt_arg or None,
+                rwy_arg or None,
+                snapshot=snapshot,
+                flight_plan=flight_plan,
+                fallback_latlon=fallback_ll,
+            )
+            if err is not None or target is None:
+                action_logs.append(f"[APPROACH ERR] {err}")
+                return (
+                    {
+                        "status": "error",
+                        "reason": err,
+                        "instruction": f"進入補助を開始できなかった理由（{err}）を1文で簡潔に機長へ伝えてください。",
+                    },
+                    False,
+                )
+            action_logs.append(f"[APPROACH START] {target.summary_ja()}")
+            if target.is_complete:
+                instr = (
+                    f"「{target.airport_icao}、滑走路{target.runway_ident}、標高{target.elevation_ft:.0f}フィート、"
+                    "進入補助を開始しました。」のように極短で報告してください。"
+                )
+            else:
+                instr = (
+                    "「マイナー飛行場のためデータが不完全です。推定値で"
+                    f"{target.airport_icao}、滑走路{target.runway_ident}の進入補助を開始します。」と1〜2文で簡潔に報告してください。"
+                )
+            return (
+                {
+                    "status": "started",
+                    "airport_icao": target.airport_icao,
+                    "runway": target.runway_ident,
+                    "elevation_ft": round(target.elevation_ft),
+                    "threshold_lat_deg": round(target.threshold_lat_deg, 5),
+                    "threshold_lon_deg": round(target.threshold_lon_deg, 5),
+                    "is_complete": target.is_complete,
+                    "incomplete_reason": target.incomplete_reason,
+                    "instruction": instr,
+                },
+                False,
+            )
+
+        if name == "stop_approach_assist":
+            if self.approach_assistant is None:
+                return (
+                    {
+                        "status": "stopped",
+                        "instruction": "進入補助はすでに停止している旨を短く伝えてください。",
+                    },
+                    False,
+                )
+            was_active = await asyncio.to_thread(self.approach_assistant.stop, "機長指示により停止")
+            action_logs.append(f"[APPROACH STOP] active={was_active}")
+            return (
+                {
+                    "status": "stopped",
+                    "was_active": was_active,
+                    "instruction": "「進入補助を停止しました。」と一言だけ報告してください。"
+                    if was_active
+                    else "「進入補助はすでに停止しています。」と一言だけ報告してください。",
+                },
+                False,
+            )
+
+        if name == "set_flight_guard":
+            enabled = bool(args.get("enabled", True))
+            if self.flight_guard is None:
+                return (
+                    {
+                        "status": "unavailable",
+                        "instruction": "常時フライト監視モジュールが利用できない旨を短く伝えてください。",
+                    },
+                    False,
+                )
+            state = await asyncio.to_thread(self.flight_guard.set_enabled, enabled)
+            action_logs.append(f"[FLIGHT GUARD] enabled={state}")
+            return (
+                {
+                    "status": "ok",
+                    "enabled": state,
+                    "instruction": "「フライト監視を再開しました。」と一言だけ報告してください。"
+                    if state
+                    else "「フライト監視を停止しました。」と一言だけ報告してください。",
                 },
                 False,
             )
@@ -1220,6 +1521,10 @@ class GeminiLiveBrain:
                     await self._disconnect_async(reason=None)
                     if attempt == 1:
                         raise
+                except Exception:
+                    # Drop potentially desynced WebSocket silently so next PTT reconnects fresh
+                    await self._disconnect_async(reason=None)
+                    raise
 
             raise RuntimeError("Live API ターン送受信に失敗しました。")
 

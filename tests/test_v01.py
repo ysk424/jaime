@@ -894,4 +894,634 @@ def test_rest_brain_screen_and_notepad_workflow(tmp_path: Path) -> None:
         monitor.stop()
 
 
+SAMPLE_OURAIRPORTS_RUNWAYS_CSV = """id,airport_ref,airport_ident,length_ft,width_ft,surface,lighted,closed,le_ident,le_latitude_deg,le_longitude_deg,le_elevation_ft,le_heading_degT,le_displaced_threshold_ft,he_ident,he_latitude_deg,he_longitude_deg,he_elevation_ft,he_heading_degT,he_displaced_threshold_ft
+101,1,NVVV,8530,148,ASP,1,0,11,-17.6927,168.3070,51,117.9,,29,-17.7037,168.3280,70,297.9,
+102,2,LFLJ,1762,131,ASP,0,0,04,,,6583,42,,22,45.39922,6.63729,6371,222,
+"""
+
+
+def test_vkb_ptt_default_and_runway_resolution(tmp_path: Path) -> None:
+    from jaime.airports import RunwayDatabase
+    from jaime.approach import classify_papi_angle, PapiStatus, resolve_runway_target
+    from jaime.ptt import DEFAULT_BUTTON, DEFAULT_PID, DEFAULT_VID
+
+    assert DEFAULT_VID == 0x231D
+    assert DEFAULT_PID == 0x0200
+    assert DEFAULT_BUTTON == 5
+
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(
+        SAMPLE_OURAIRPORTS_CSV
+        + '4,NVVV,medium_airport,"Bauerfield International Airport",-17.6993,168.3200,70,OC,VU,VU-SEE,"Port Vila",yes,NVVV,VLI,NVVV,\n',
+        encoding="utf-8",
+    )
+    rwy_csv = tmp_path / "runways.csv"
+    rwy_csv.write_text(SAMPLE_OURAIRPORTS_RUNWAYS_CSV, encoding="utf-8")
+
+    apt_db = AirportDatabase(cache_path=apt_csv, allow_network=False)
+    rwy_db = RunwayDatabase(cache_path=rwy_csv, allow_network=False)
+
+    # Complete major/medium airport runway (NVVV RWY 11) via airport name search
+    target, err = resolve_runway_target("Port Vila", "11", airport_db=apt_db, runway_db=rwy_db)
+    assert err is None and target is not None
+    assert target.airport_icao == "NVVV"
+    assert target.runway_ident == "11"
+    assert target.is_complete is True
+    assert abs(target.elevation_ft - 51.0) < 0.01
+    assert abs(target.threshold_lat_deg - (-17.6927)) < 0.0001
+    assert abs(target.heading_true_deg - 117.9) < 0.1
+
+    # Incomplete minor airfield (LFLJ RWY 04 has empty threshold lat/lon -> estimated mode!)
+    minor, err_m = resolve_runway_target("LFLJ", "4", airport_db=apt_db, runway_db=rwy_db)
+    assert err_m is None and minor is not None
+    assert minor.airport_icao == "LFLJ"
+    assert minor.runway_ident == "04"
+    assert minor.is_complete is False
+    assert minor.incomplete_reason is not None
+
+    # 5-level virtual PAPI classification around 3.0 deg
+    assert classify_papi_angle(3.70) == PapiStatus.HIGH
+    assert classify_papi_angle(3.30) == PapiStatus.SLIGHTLY_HIGH
+    assert classify_papi_angle(3.00) == PapiStatus.OK
+    assert classify_papi_angle(2.65) == PapiStatus.SLIGHTLY_LOW
+    assert classify_papi_angle(2.20) == PapiStatus.LOW
+    # Hysteresis keeps OK when hovering just at 3.19 deg
+    assert classify_papi_angle(3.19, prev=PapiStatus.OK) == PapiStatus.OK
+    assert classify_papi_angle(3.25, prev=PapiStatus.OK) == PapiStatus.SLIGHTLY_HIGH
+
+
+def test_approach_assistant_papi_height_gear_touchdown_and_live_stop(tmp_path: Path) -> None:
+    import math
+    import wave
+
+    from jaime.airports import RunwayDatabase
+    from jaime.approach import ApproachAssistant, offset_latlon_ft
+
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(
+        SAMPLE_OURAIRPORTS_CSV
+        + '4,NVVV,medium_airport,"Bauerfield International Airport",-17.6993,168.3200,70,OC,VU,VU-SEE,"Port Vila",yes,NVVV,VLI,NVVV,\n',
+        encoding="utf-8",
+    )
+    rwy_csv = tmp_path / "runways.csv"
+    rwy_csv.write_text(SAMPLE_OURAIRPORTS_RUNWAYS_CSV, encoding="utf-8")
+
+    # Create a tiny valid WAV file to verify preloading & playback dispatch
+    voices_dir = tmp_path / "voices"
+    voices_dir.mkdir()
+    wav_path = voices_dir / "papi_ok.wav"
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * 160)
+
+    apt_db = AirportDatabase(cache_path=apt_csv, allow_network=False)
+    rwy_db = RunwayDatabase(cache_path=rwy_csv, allow_network=False)
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+
+    played_clips: list[int] = []
+    assistant = ApproachAssistant(
+        monitor=monitor,
+        airport_db=apt_db,
+        runway_db=rwy_db,
+        voices_dir=voices_dir,
+        audio_player=lambda samples, sr: played_clips.append(len(samples)),
+    )
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(
+        api_key="dummy",
+        autopilot=ap,
+        idle_timeout_s=10.0,
+        airport_db=apt_db,
+        approach_assistant=assistant,
+    )
+    try:
+        # 1. Start on minor airfield via Live tool -> emits minor_airport warning, then stops via Live tool
+        logs: list[str] = []
+        r_start, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "a1", "name": "start_approach_assist", "args": {"airport_icao": "LFLJ", "runway": "04"}},
+                _sample_snapshot(lat=45.35, lon=6.60, alt=8000.0, on_ground=False),
+                None,
+                logs,
+            )
+        )
+        assert r_start["status"] == "started"
+        assert r_start["is_complete"] is False
+        assert assistant.active is True
+
+        r_stop, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "a2", "name": "stop_approach_assist", "args": {}},
+                _sample_snapshot(lat=45.35, lon=6.60, alt=8000.0, on_ground=False),
+                None,
+                logs,
+            )
+        )
+        assert r_stop["status"] == "stopped" and r_stop["was_active"] is True
+        assert assistant.active is False
+
+        # 2. Full final approach simulation on NVVV RWY 11 (elevation 51ft, heading 117.9 degT)
+        # Place aircraft near NVVV (outside the 8NM PAPI cone first so e0 tests startup PAPI inside cone)
+        nvvv_far_approach = _sample_snapshot(lat=-17.55, lon=168.10, alt=2500.0, hdg=118.0, on_ground=False)
+        target, err = assistant.start("NVVV", "11", snapshot=nvvv_far_approach)
+        assert err is None and target is not None and target.is_complete is True
+
+        def _snap_on_final(
+            dist_before_aim_ft: float,
+            height_above_rwy_ft: float,
+            *,
+            wheel_agl_ft: float | None = None,
+            gear_pct: float = 0.0,
+            on_ground: bool = False,
+            ts: float = 1000.0,
+        ) -> TelemetrySnapshot:
+            lat, lon = offset_latlon_ft(
+                target.aiming_lat_deg,
+                target.aiming_lon_deg,
+                (target.heading_true_deg + 180.0) % 360.0,
+                dist_before_aim_ft,
+            )
+            w_agl = wheel_agl_ft if wheel_agl_ft is not None else max(0.0, height_above_rwy_ft - 6.0)
+            return TelemetrySnapshot(
+                timestamp=ts,
+                connected=True,
+                title="Pilatus PC-12 NGX",
+                lat_deg=lat,
+                lon_deg=lon,
+                alt_msl_ft=target.elevation_ft + height_above_rwy_ft,
+                alt_agl_ft=w_agl + 6.0,
+                alt_agl_minus_cg_ft=w_agl,
+                ias_kt=95.0,
+                gs_kt=95.0,
+                vs_fpm=-500.0,
+                hdg_mag_deg=106.0,
+                pitch_deg=0.0,
+                bank_deg=0.0,
+                on_ground=on_ground,
+                ap_master=False,
+                fd_active=False,
+                ap_hdg_lock=False,
+                ap_hdg_bug_deg=0.0,
+                ap_alt_lock=False,
+                ap_alt_bug_ft=0.0,
+                ap_vs_lock=False,
+                ap_vs_bug_fpm=0.0,
+                ap_nav_lock=False,
+                flaps_pct=100.0,
+                gear_down=gear_pct >= 95.0,
+                gear_extended_pct=gear_pct,
+            )
+
+        # Startup on 3.0 deg glide path at ~12,000 ft (~2 NM) -> height ~629 ft -> emits papi_ok once
+        e0 = assistant.on_snapshot(_snap_on_final(12000.0, 12000.0 * math.tan(math.radians(3.0)), gear_pct=0.0, ts=100.0))
+        assert e0 == ["papi_ok"]
+        # Give voice worker thread a moment to play the preloaded papi_ok.wav before high-priority calls arrive
+        deadline = time.monotonic() + 1.0
+        while not played_clips and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert len(played_clips) >= 1
+
+        # Same PAPI state -> no duplicate PAPI spam
+        e1 = assistant.on_snapshot(_snap_on_final(11500.0, 11500.0 * math.tan(math.radians(3.0)), gear_pct=0.0, ts=101.0))
+        assert e1 == []
+
+        # Drift high (3.7 deg) -> emits papi_high immediately
+        e2 = assistant.on_snapshot(_snap_on_final(10500.0, 10500.0 * math.tan(math.radians(3.7)), gear_pct=0.0, ts=102.0))
+        assert e2 == ["papi_high"]
+
+        # Descend through 500ft with gear UP -> gear_warning!
+        e3 = assistant.on_snapshot(_snap_on_final(9200.0, 495.0, gear_pct=0.0, ts=103.0))
+        assert "gear_warning" in e3
+
+        # Lower gear and descend cleanly through 400 -> 300 -> 200 -> 100 -> 50 -> 10 -> 5
+        e_400 = assistant.on_snapshot(_snap_on_final(7500.0, 404.0, gear_pct=100.0, ts=104.0))
+        assert "alt_400" in e_400
+        e_300 = assistant.on_snapshot(_snap_on_final(5700.0, 303.0, gear_pct=100.0, ts=105.0))
+        assert "alt_300" in e_300
+        e_200 = assistant.on_snapshot(_snap_on_final(3800.0, 203.0, gear_pct=100.0, ts=106.0))
+        assert "alt_200" in e_200
+        e_100 = assistant.on_snapshot(_snap_on_final(1900.0, 104.0, wheel_agl_ft=98.0, gear_pct=100.0, ts=107.0))
+        assert e_100 == ["alt_100"]  # Below 100ft: PAPI suppressed
+        e_50 = assistant.on_snapshot(_snap_on_final(950.0, 54.0, wheel_agl_ft=48.0, gear_pct=100.0, ts=108.0))
+        assert e_50 == ["alt_50"]
+        e_10 = assistant.on_snapshot(_snap_on_final(200.0, 15.0, wheel_agl_ft=9.0, gear_pct=100.0, ts=109.0))
+        assert e_10 == ["alt_10"]
+        e_5 = assistant.on_snapshot(_snap_on_final(100.0, 10.0, wheel_agl_ft=4.5, gear_pct=100.0, ts=110.0))
+        assert e_5 == ["alt_5"]
+
+        # Touchdown -> brief bounce (<1.2s) does not stop, sustained >= 1.2s stops automatically
+        assistant.on_snapshot(_snap_on_final(0.0, 6.0, wheel_agl_ft=0.0, gear_pct=100.0, on_ground=True, ts=111.0))
+        assert assistant.active is True
+        assistant.on_snapshot(_snap_on_final(0.0, 6.0, wheel_agl_ft=0.0, gear_pct=100.0, on_ground=True, ts=112.5))
+        assert assistant.active is False
+
+        # 3. Stale far-away airport guard (> 100 NM across Date Line: Hawaii -> Vanuatu NVVV rejected!)
+        hawaii_snap = _sample_snapshot(lat=19.74, lon=-156.05, alt=1500.0, hdg=176.0, on_ground=False)
+        far_target, far_err = assistant.start("NVVV", "11", snapshot=hawaii_snap)
+        assert far_target is None and far_err is not None and "離れています" in far_err
+    finally:
+        assistant.close()
+        live.close()
+        monitor.stop()
+
+
+def test_pc12_gear_ratio_saba_heading_and_wide_base_startup_papi(tmp_path: Path) -> None:
+    from jaime.airports import RunwayDatabase
+    from jaime.approach import ApproachAssistant, _runway_number_deg, resolve_runway_target
+
+    # Regression: 2-digit runway numbers must never match single first digit
+    from jaime.approach import VOICE_FILE_SPECS
+
+    assert "retry" in VOICE_FILE_SPECS
+    assert _runway_number_deg("30") == 300.0
+    assert _runway_number_deg("11") == 110.0
+    assert _runway_number_deg("04L") == 40.0
+
+    # Regression: MSFS 2024 PC-12 returns GEAR TOTAL PCT EXTENDED in 0.0..1.0 ratio
+    snap_gear_down = TelemetrySnapshot.from_simdata(
+        {"TITLE": "PC-12 NGX VIP", "GEAR HANDLE POSITION": 1, "GEAR TOTAL PCT EXTENDED": 1.0}
+    )
+    snap_gear_up = TelemetrySnapshot.from_simdata(
+        {"TITLE": "PC-12 NGX VIP", "GEAR HANDLE POSITION": 0, "GEAR TOTAL PCT EXTENDED": 0.0}
+    )
+    assert snap_gear_down.gear_down_and_locked is True
+    assert snap_gear_up.gear_down_and_locked is False
+
+    # Regression: TNCS (Saba) has both end coords but blank heading_degT -> compute ~292.6 degT
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(
+        SAMPLE_OURAIRPORTS_CSV
+        + '5,TNCS,small_airport,"Juancho E. Yrausquin Airport",17.64533,-63.220514,60,NA,BQ,BQ-SA,"Zion\'s Hill",yes,TNCS,SAB,TNCS,\n',
+        encoding="utf-8",
+    )
+    rwy_csv = tmp_path / "runways.csv"
+    rwy_csv.write_text(
+        "id,airport_ref,airport_ident,length_ft,width_ft,surface,lighted,closed,le_ident,le_latitude_deg,le_longitude_deg,le_elevation_ft,le_heading_degT,le_displaced_threshold_ft,he_ident,he_latitude_deg,he_longitude_deg,he_elevation_ft,he_heading_degT,he_displaced_threshold_ft\n"
+        "201,5,TNCS,1312,59,CON,0,0,12,17.646076,-63.222306,,,170,30,17.644697,-63.218814,,,150\n",
+        encoding="utf-8",
+    )
+    apt_db = AirportDatabase(cache_path=apt_csv, allow_network=False)
+    rwy_db = RunwayDatabase(cache_path=rwy_csv, allow_network=False)
+    tncs, err = resolve_runway_target("TNCS", "30", airport_db=apt_db, runway_db=rwy_db)
+    assert err is None and tncs is not None
+    assert 290.0 <= tncs.heading_true_deg <= 295.0
+
+    # Regression: PAPI starts immediately from wide base leg (e.g. 2.2 NM south-east, high at 1500 ft)
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    assistant = ApproachAssistant(
+        monitor=monitor,
+        airport_db=apt_db,
+        runway_db=rwy_db,
+        voices_dir=tmp_path / "no_voices",
+    )
+    try:
+        base_snap = TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "PC-12 NGX VIP",
+                "PLANE LATITUDE": 17.610,
+                "PLANE LONGITUDE": -63.210,
+                "PLANE ALTITUDE": 1500.0,
+                "PLANE ALT ABOVE GROUND": 1500.0,
+                "PLANE ALT ABOVE GROUND MINUS CG": 1495.0,
+                "GEAR HANDLE POSITION": 1,
+                "GEAR TOTAL PCT EXTENDED": 1.0,
+                "SIM ON GROUND": 0,
+            }
+        )
+        t, e = assistant.start("TNCS", "30", snapshot=base_snap)
+        assert e is None and t is not None
+        assert assistant._last_papi is not None and assistant._last_papi.value == "papi_high"
+
+        # Descending across 500ft with gear down (1.0) must NOT emit gear_warning
+        desc_snap = TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "PC-12 NGX VIP",
+                "PLANE LATITUDE": 17.638,
+                "PLANE LONGITUDE": -63.200,
+                "PLANE ALTITUDE": 520.0,
+                "PLANE ALT ABOVE GROUND": 520.0,
+                "PLANE ALT ABOVE GROUND MINUS CG": 515.0,
+                "GEAR HANDLE POSITION": 1,
+                "GEAR TOTAL PCT EXTENDED": 1.0,
+                "SIM ON GROUND": 0,
+            }
+        )
+        ev = assistant.on_snapshot(desc_snap)
+        assert "gear_warning" not in ev
+    finally:
+        assistant.close()
+        monitor.stop()
+
+
+def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
+    from jaime.telemetry import format_clock_direction_ja, relative_bearing_to_target_deg
+
+    # Verify exact 36-sector mapping around the full 360-degree clock face
+    assert format_clock_direction_ja(0.0) == ("12時", 0)
+    assert format_clock_direction_ja(10.0) == ("12時より少し右", 1)
+    assert format_clock_direction_ja(20.0) == ("1時より少し左", 2)
+    assert format_clock_direction_ja(30.0) == ("1時", 3)
+    assert format_clock_direction_ja(80.0) == ("3時より少し左", 8)
+    assert format_clock_direction_ja(90.0) == ("3時", 9)
+    assert format_clock_direction_ja(100.0) == ("3時より少し右", 10)  # 36分の10方位
+    assert format_clock_direction_ja(180.0) == ("6時", 18)
+    assert format_clock_direction_ja(270.0) == ("9時", 27)
+    assert format_clock_direction_ja(350.0) == ("12時より少し左", 35)
+    assert format_clock_direction_ja(356.0) == ("12時", 0)
+
+    # Aircraft flying due East (090 degT), target roughly SSW (190 degT) -> relative 100 deg -> 3時より少し右
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(
+        SAMPLE_OURAIRPORTS_CSV
+        + '6,SBRJ,medium_airport,"Santos Dumont Airport",-22.9105,-43.1631,11,SA,BR,BR-RJ,"Rio de Janeiro",yes,SBRJ,SDU,SBRJ,\n',
+        encoding="utf-8",
+    )
+    apt_db = AirportDatabase(cache_path=apt_csv, allow_network=False)
+
+    # Position ~5 NM NNE of SBRJ (so SBRJ is at true bearing ~190 deg from aircraft); aircraft heading 090 degT
+    snap = TelemetrySnapshot.from_simdata(
+        {
+            "TITLE": "PC-12 NGX VIP",
+            "PLANE LATITUDE": -22.8285,
+            "PLANE LONGITUDE": -43.1475,
+            "PLANE HEADING DEGREES TRUE": 90.0,
+            "PLANE HEADING DEGREES MAGNETIC": 113.0,
+            "PLANE ALTITUDE": 3500.0,
+            "SIM ON GROUND": 0,
+        }
+    )
+    rel = relative_bearing_to_target_deg(snap, -22.9105, -43.1631)
+    clock_ja, sec36 = format_clock_direction_ja(rel)
+    assert clock_ja == "3時より少し右" and sec36 == 10
+
+    # Live & REST lookup_airport_coordinates (explicit ICAO and auto-nearest when omitted)
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0, airport_db=apt_db)
+    rest = JaimeBrain(api_key="dummy", autopilot=ap, airport_db=apt_db)
+    try:
+        logs: list[str] = []
+        resp_live, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "clk1", "name": "lookup_airport_coordinates", "args": {"icao_code": "SBRJ"}},
+                snap,
+                None,
+                logs,
+            )
+        )
+        assert resp_live["status"] == "ok"
+        assert resp_live["clock_direction_ja"] == "3時より少し右"
+        assert resp_live["clock_sector_36"] == 10
+        assert 4.0 <= resp_live["distance_nm"] <= 6.0
+
+        # Empty icao_code auto-locates nearest airport (SBRJ)
+        resp_near, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "clk2", "name": "lookup_airport_coordinates", "args": {}},
+                snap,
+                None,
+                logs,
+            )
+        )
+        assert resp_near["status"] == "ok"
+        assert resp_near["icao_code"] == "SBRJ"
+        assert resp_near["clock_direction_ja"] == "3時より少し右"
+
+        # REST reply speaks clock direction & distance directly
+        rest._post_gemini = lambda _m, _p: {  # type: ignore[method-assign]
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [{"functionCall": {"name": "lookup_airport_coordinates", "args": {"icao_code": "SBRJ"}}}]
+                    }
+                }
+            ]
+        }
+        t_rest = rest.handle_user_parts([{"text": "SBRJはどこ？"}], snap, None)
+        assert "3時より少し右" in t_rest.reply_text and "マイル" in t_rest.reply_text
+
+        # Waypoint support: Live GPS next waypoint + named .PLN waypoint (ALAIN)
+        pln_file = tmp_path / "wp.PLN"
+        pln_file.write_text(SAMPLE_MSFS2024_PLN, encoding="utf-8")
+        plan = parse_pln_file(pln_file)
+        wp_snap = TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "PC-12 NGX VIP",
+                "PLANE LATITUDE": 24.20,
+                "PLANE LONGITUDE": 55.6667,
+                "PLANE HEADING DEGREES TRUE": 0.0,
+                "PLANE HEADING DEGREES MAGNETIC": 2.0,
+                "GPS IS ACTIVE FLIGHT PLAN": 1,
+                "GPS WP NEXT ID": "ALAIN",
+                "GPS WP NEXT LAT": 24.30,
+                "GPS WP NEXT LON": 55.6667,
+                "GPS WP DISTANCE": 11112.0,
+            }
+        )
+        assert "12時" in wp_snap.to_glass_cockpit_text()
+        resp_wp_next, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "clk3", "name": "lookup_airport_coordinates", "args": {"icao_code": "next"}},
+                wp_snap,
+                plan,
+                logs,
+            )
+        )
+        assert resp_wp_next["status"] == "ok"
+        assert resp_wp_next["icao_code"] == "ALAIN"
+        assert resp_wp_next["clock_direction_ja"] == "12時"
+
+        resp_wp_named, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "clk4", "name": "lookup_airport_coordinates", "args": {"icao_code": "ALAIN"}},
+                wp_snap,
+                plan,
+                logs,
+            )
+        )
+        assert resp_wp_named["status"] == "ok"
+        assert resp_wp_named["icao_code"] == "ALAIN"
+        assert resp_wp_named["clock_direction_ja"] == "12時"
+    finally:
+        live.close()
+        monitor.stop()
+
+
+def test_flight_guard_career_mode_warnings_cooldown_and_toggle(tmp_path: Path) -> None:
+    from jaime.approach import ApproachVoicePlayer
+    from jaime.flight_guard import FlightGuard
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    voice = ApproachVoicePlayer(voices_dir=tmp_path / "empty")
+    guard = FlightGuard(monitor=monitor, voice=voice, enabled=True, cooldown_s=15.0)
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0, flight_guard=guard)
+
+    def _air_snap(
+        *,
+        alt: float = 8000.0,
+        ias: float = 180.0,
+        barber: float = 236.0,
+        flaps: float = 0.0,
+        bank: float = 0.0,
+        overspeed: bool = False,
+        stall: bool = False,
+        ldg_light: bool = True,
+        on_ground: bool = False,
+        ts: float = 100.0,
+    ) -> TelemetrySnapshot:
+        return TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "PC-12 NGX VIP",
+                "PLANE ALTITUDE": alt,
+                "AIRSPEED INDICATED": ias,
+                "AIRSPEED BARBER POLE": barber,
+                "FLAPS HANDLE PERCENT": flaps,
+                "PLANE BANK DEGREES": bank,
+                "OVERSPEED WARNING": 1 if overspeed else 0,
+                "STALL WARNING": 1 if stall else 0,
+                "LIGHT LANDING": 1 if ldg_light else 0,
+                "SIM ON GROUND": 1 if on_ground else 0,
+            },
+            ts=ts,
+        )
+
+    try:
+        # 1. On ground -> no airborne warnings
+        assert guard.on_snapshot(_air_snap(ias=25.0, on_ground=True, ts=100.0)) == []
+
+        # 2. Below 10,000ft approaching 250kt (242kt on HJet with 270kt barber pole) -> warn_speed_250
+        assert guard.on_snapshot(_air_snap(alt=8500.0, ias=242.0, barber=270.0, ts=101.0)) == ["warn_speed_250"]
+        # Cooldown prevents immediate repeat
+        assert guard.on_snapshot(_air_snap(alt=8500.0, ias=243.0, barber=270.0, ts=105.0)) == []
+
+        # 3. Altitude-dependent Vmo barber pole caution on PC-12 at FL200 (barber pole drops to 215kt)
+        assert guard.on_snapshot(_air_snap(alt=20000.0, ias=208.0, barber=215.0, ts=110.0)) == ["warn_vmo"]
+        # Hard overspeed at 214kt (within 2kt of barber pole) -> warn_overspeed
+        assert guard.on_snapshot(_air_snap(alt=20000.0, ias=214.0, barber=215.0, ts=112.0)) == ["warn_overspeed"]
+
+        # 4. Flaps speed pre-warning (Flaps 15 = 35% at 161kt -> warn_flaps_speed)
+        assert guard.on_snapshot(_air_snap(alt=4000.0, ias=161.0, barber=236.0, flaps=35.0, ts=120.0)) == [
+            "warn_flaps_speed"
+        ]
+
+        # 5. Excessive bank angle (> 35 deg): momentary bump ignored, sustained >= 1.5s warns
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=130.0)) == []
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=132.0)) == ["warn_bank"]
+
+        # 6. Stall warning is intentionally disabled so it never overlaps cockpit stick shaker
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=72.0, stall=True, ts=140.0)) == []
+
+        # 7. Descending through 10,000ft with landing lights OFF -> warn_landing_lights
+        assert guard.on_snapshot(_air_snap(alt=10400.0, ias=200.0, ldg_light=False, ts=150.0)) == []
+        assert guard.on_snapshot(_air_snap(alt=9900.0, ias=200.0, ldg_light=False, ts=152.0)) == [
+            "warn_landing_lights"
+        ]
+
+        # 8. Voice toggle via Live tool pauses monitoring cleanly
+        logs: list[str] = []
+        resp_off, _ = asyncio.run(
+            live._handle_tool_call({"id": "fg1", "name": "set_flight_guard", "args": {"enabled": False}}, None, None, logs)
+        )
+        assert resp_off["status"] == "ok" and resp_off["enabled"] is False
+        assert guard.on_snapshot(_air_snap(alt=20000.0, ias=214.0, barber=215.0, ts=180.0)) == []
+    finally:
+        guard.stop()
+        voice.stop()
+        live.close()
+        monitor.stop()
+
+
+def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0)
+    rest = JaimeBrain(api_key="dummy", autopilot=ap)
+    try:
+        logs: list[str] = []
+        # 1. Turn multiple overhead lights + No Smoking + Seatbelts ON via Live tool
+        resp1, _ = asyncio.run(
+            live._handle_tool_call(
+                {
+                    "id": "ov1",
+                    "name": "set_lights_and_cabin_signs",
+                    "args": {
+                        "landing_lights": True,
+                        "taxi_lights": True,
+                        "strobe_lights": False,
+                        "no_smoking": True,
+                        "seatbelts": True,
+                    },
+                },
+                monitor.refresh_now(),
+                None,
+                logs,
+            )
+        )
+        assert resp1["status"] == "executed_ok"
+        assert "禁煙サインオン" in resp1["summary"] and "シートベルトサインオン" in resp1["summary"]
+        snap1 = monitor.refresh_now()
+        assert snap1 is not None
+        assert snap1.landing_lights_on is True
+        assert snap1.taxi_lights_on is True
+        assert snap1.strobe_lights_on is False
+        assert snap1.no_smoking_on is True
+        assert snap1.seatbelts_on is True
+        assert "禁煙=ON" in snap1.to_glass_cockpit_text()
+        assert "シートベルト=ON" in snap1.to_glass_cockpit_text()
+
+        # 2. Calling seatbelts=True & no_smoking=True AGAIN must stay ON (idempotent toggle protection!)
+        resp2, _ = asyncio.run(
+            live._handle_tool_call(
+                {
+                    "id": "ov2",
+                    "name": "set_lights_and_cabin_signs",
+                    "args": {"no_smoking": True, "seatbelts": True},
+                },
+                snap1,
+                None,
+                logs,
+            )
+        )
+        assert resp2["status"] == "executed_ok"
+        snap2 = monitor.refresh_now()
+        assert snap2 is not None and snap2.no_smoking_on is True and snap2.seatbelts_on is True
+
+        # 3. Turn them OFF via REST tool
+        rest._post_gemini = lambda _m, _p: {  # type: ignore[method-assign]
+            "candidates": [
+                {
+                    "content": {
+                        "parts": [
+                            {
+                                "functionCall": {
+                                    "name": "set_lights_and_cabin_signs",
+                                    "args": {"landing_lights": False, "seatbelts": False, "no_smoking": False},
+                                }
+                            }
+                        ]
+                    }
+                }
+            ]
+        }
+        t_rest = rest.handle_user_parts([{"text": "着陸灯とシートベルトと禁煙オフ"}], snap2, None)
+        assert "セットしました" in t_rest.reply_text
+        snap3 = monitor.refresh_now()
+        assert snap3 is not None
+        assert snap3.landing_lights_on is False
+        assert snap3.seatbelts_on is False
+        assert snap3.no_smoking_on is False
+    finally:
+        live.close()
+        monitor.stop()
+
+
+
 

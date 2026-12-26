@@ -6,7 +6,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-FORBIDDEN_SUFFIXES = {".dll", ".exe", ".pem", ".key", ".log", ".pdb"}
+FORBIDDEN_SUFFIXES = {".dll", ".exe", ".pem", ".key", ".log", ".pdb", ".wav", ".mp3", ".ogg", ".m4a", ".flac"}
 SECRET_PATTERN = re.compile(
     r"eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]+\.|"
     r"AIza[0-9A-Za-z_-]{35}|"

@@ -514,3 +514,107 @@ class AutopilotController:
             warnings=tuple(warnings),
             after=after,
         )
+
+    def execute_overhead_switches(self, cmd: OverheadSwitchCommand) -> ExecutionResult:
+        """Immediately set overhead lights, No Smoking, and Seatbelt switches with read-back verification."""
+        if cmd.is_empty():
+            return ExecutionResult(ok=False, summary_ja="操作するスイッチが指定されていません。")
+
+        # Refresh current state first so toggle-only events are idempotent (never invert an already-matching switch)
+        before = self.monitor.refresh_now(timeout_s=1.5) or self.monitor.get_snapshot()
+
+        for field_name, evt_name, is_set_event, snap_attr, _label in _OVERHEAD_SWITCH_SPECS:
+            desired = getattr(cmd, field_name)
+            if desired is None:
+                continue
+            if is_set_event:
+                self.monitor.send_event(evt_name, 1 if desired else 0)
+            else:
+                curr = getattr(before, snap_attr, None) if before is not None else None
+                if curr is None or bool(curr) != bool(desired):
+                    self.monitor.send_event(evt_name, 0)
+
+        if self.verify_delay_s > 0:
+            time.sleep(self.verify_delay_s)
+
+        after = self.monitor.refresh_now(timeout_s=2.0)
+        if after is None:
+            return ExecutionResult(
+                ok=False,
+                summary_ja="コマンドは送信しましたが、反映状態の再読み取りに失敗しました。",
+            )
+
+        warnings: list[str] = []
+        for field_name, _evt_name, _is_set, snap_attr, label in _OVERHEAD_SWITCH_SPECS:
+            desired = getattr(cmd, field_name)
+            if desired is None:
+                continue
+            actual = getattr(after, snap_attr, None)
+            if actual is not None and bool(actual) != bool(desired):
+                warnings.append(f"{label}={'ON' if actual else 'OFF'}")
+
+        if not warnings:
+            return ExecutionResult(
+                ok=True,
+                summary_ja=f"{cmd.summary_ja()}、セットしました。",
+                after=after,
+            )
+        return ExecutionResult(
+            ok=False,
+            summary_ja=f"コマンドを送信しましたが一部未反映です（{', '.join(warnings)}）。",
+            warnings=tuple(warnings),
+            after=after,
+        )
+
+
+_OVERHEAD_SWITCH_SPECS: tuple[tuple[str, str, bool, str, str], ...] = (
+    ("landing_lights", "LANDING_LIGHTS_SET", True, "landing_lights_on", "着陸灯"),
+    ("taxi_lights", "TAXI_LIGHTS_SET", True, "taxi_lights_on", "タキシング灯"),
+    ("beacon_lights", "BEACON_LIGHTS_SET", True, "beacon_lights_on", "ビーコンライト"),
+    ("nav_lights", "NAV_LIGHTS_SET", True, "nav_lights_on", "ナビライト"),
+    ("strobe_lights", "STROBES_SET", True, "strobe_lights_on", "ストロボライト"),
+    ("recognition_lights", "TOGGLE_RECOGNITION_LIGHTS", False, "recognition_lights_on", "レコグニションライト"),
+    ("wing_lights", "TOGGLE_WING_LIGHTS", False, "wing_lights_on", "ウィングライト"),
+    ("logo_lights", "TOGGLE_LOGO_LIGHTS", False, "logo_lights_on", "ロゴライト"),
+    ("no_smoking", "CABIN_NO_SMOKING_ALERT_SWITCH_TOGGLE", False, "no_smoking_on", "禁煙サイン"),
+    ("seatbelts", "CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE", False, "seatbelts_on", "シートベルトサイン"),
+)
+
+
+@dataclass(frozen=True)
+class OverheadSwitchCommand:
+    """Validated overhead panel switch bundle (lights, No Smoking, and Seatbelt signs)."""
+
+    landing_lights: bool | None = None
+    taxi_lights: bool | None = None
+    beacon_lights: bool | None = None
+    nav_lights: bool | None = None
+    strobe_lights: bool | None = None
+    recognition_lights: bool | None = None
+    wing_lights: bool | None = None
+    logo_lights: bool | None = None
+    no_smoking: bool | None = None
+    seatbelts: bool | None = None
+
+    def is_empty(self) -> bool:
+        return all(getattr(self, f) is None for f, *_ in _OVERHEAD_SWITCH_SPECS)
+
+    def summary_ja(self) -> str:
+        parts: list[str] = []
+        for field_name, _evt, _is_set, _attr, label in _OVERHEAD_SWITCH_SPECS:
+            val = getattr(self, field_name)
+            if val is not None:
+                parts.append(f"{label}{'オン' if val else 'オフ'}")
+        return "、".join(parts)
+
+
+def validate_overhead_switches(raw_args: dict[str, Any]) -> tuple[OverheadSwitchCommand | None, str | None]:
+    """Parse requested overhead light / cabin sign switches into an OverheadSwitchCommand."""
+    kwargs: dict[str, bool | None] = {}
+    for field_name, *_ in _OVERHEAD_SWITCH_SPECS:
+        val = raw_args.get(field_name)
+        kwargs[field_name] = bool(val) if val is not None else None
+    cmd = OverheadSwitchCommand(**kwargs)
+    if cmd.is_empty():
+        return None, "操作するライトまたはキャビンサインを指定してください。"
+    return cmd, None
