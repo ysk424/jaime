@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from ctypes import addressof, c_char, sizeof
 from dataclasses import dataclass
 import math
@@ -652,6 +652,8 @@ class TelemetryMonitor:
 
         self._sc_lock = threading.RLock()
         self._sc: SimConnect | MockSimConnect | None = None
+        self._input_events_cache: dict[str, int] | None = None
+        self._input_events_upper: dict[str, tuple[str, int]] = {}
         self._snapshot_lock = threading.Lock()
         self._snapshot: TelemetrySnapshot | None = None
         self._active_pln_path: Path | None = None
@@ -686,6 +688,16 @@ class TelemetryMonitor:
             return self._sc is not None
 
     @property
+    def has_input_events(self) -> bool:
+        with self._sc_lock:
+            return self._sc is not None and bool(getattr(self._sc, "has_input_events", False))
+
+    def _clear_input_events_cache(self) -> None:
+        with self._sc_lock:
+            self._input_events_cache = None
+            self._input_events_upper = {}
+
+    @property
     def last_error(self) -> str | None:
         return self._last_error
 
@@ -695,6 +707,7 @@ class TelemetryMonitor:
             return self._mission_generation
 
     def _notify_mission_change(self, reason: str) -> None:
+        self._clear_input_events_cache()
         with self._snapshot_lock:
             self._mission_generation += 1
             self._active_pln_path = None
@@ -729,6 +742,8 @@ class TelemetryMonitor:
                 except Exception:
                     pass
                 self._sc = None
+            self._input_events_cache = None
+            self._input_events_upper = {}
 
     def _register_system_events(self, sc: SimConnect) -> None:
         """Subscribe to MSFS flight/mission lifecycle events so stale mission data is purged immediately."""
@@ -776,6 +791,8 @@ class TelemetryMonitor:
                     sc = SimConnect(name="JaimeCoPilot", dll_path=self.dll_path, verbose=False)
                     self._register_system_events(sc)
                     self._sc = sc
+                self._input_events_cache = None
+                self._input_events_upper = {}
                 self._last_error = None
                 return True
             except Exception as exc:
@@ -816,6 +833,8 @@ class TelemetryMonitor:
                 except Exception:
                     pass
                 self._sc = None
+                self._input_events_cache = None
+                self._input_events_upper = {}
                 return None
 
         if not data:
@@ -1054,6 +1073,71 @@ class TelemetryMonitor:
                 raise ConnectionError(f"MSFS 2024 に接続されていません: {self._last_error}")
             assert self._sc is not None
             self._sc.send_event(event_name, data)
+
+    def list_input_events(self, refresh: bool = False, timeout_s: float = 2.0) -> dict[str, int]:
+        """Enumerate MSFS 2024 aircraft Input Events (B-vars) with per-aircraft caching."""
+        with self._sc_lock:
+            if self._sc is None and not self._ensure_connected():
+                return {}
+            assert self._sc is not None
+            if not getattr(self._sc, "has_input_events", False):
+                return {}
+            if not refresh and self._input_events_cache is not None:
+                return dict(self._input_events_cache)
+            try:
+                found = self._sc.enumerate_input_events(timeout_seconds=timeout_s)
+            except Exception:
+                return {}
+            if found:
+                self._input_events_cache = dict(found)
+                self._input_events_upper = {k.upper(): (k, v) for k, v in found.items()}
+                return dict(found)
+            return {}
+
+    def resolve_input_event(
+        self,
+        candidate_names: Sequence[str],
+        refresh: bool = False,
+        timeout_s: float = 2.0,
+    ) -> tuple[str, int] | None:
+        """Resolve the first matching MSFS 2024 Input Event (name, hash) from ordered candidate names."""
+        if not candidate_names:
+            return None
+        with self._sc_lock:
+            if refresh or self._input_events_cache is None:
+                self.list_input_events(refresh=refresh, timeout_s=timeout_s)
+            for cand in candidate_names:
+                hit = self._input_events_upper.get(cand.strip().upper())
+                if hit is not None:
+                    return hit
+            return None
+
+    def get_input_event_value(self, event_hash: int, timeout_s: float = 1.0) -> float | None:
+        """Read current numeric value of an MSFS 2024 Input Event by hash."""
+        with self._sc_lock:
+            if self._sc is None and not self._ensure_connected():
+                return None
+            assert self._sc is not None
+            if not getattr(self._sc, "has_input_events", False):
+                return None
+            try:
+                val = self._sc.get_input_event(event_hash, timeout_seconds=timeout_s)
+            except Exception:
+                return None
+            if isinstance(val, (int, float)):
+                return float(val)
+            return None
+
+    def set_input_event_value(self, event_hash: int, value: float) -> bool:
+        """Write a numeric value to an MSFS 2024 Input Event by hash."""
+        with self._sc_lock:
+            if self._sc is None and not self._ensure_connected():
+                raise ConnectionError(f"MSFS 2024 に接続されていません: {self._last_error}")
+            assert self._sc is not None
+            if not getattr(self._sc, "has_input_events", False):
+                return False
+            self._sc.set_input_event(event_hash, float(value))
+            return True
 
     def _loop(self) -> None:
         while not self._stop_event.is_set():

@@ -16,6 +16,7 @@ from jaime.autopilot import (
     parse_ils_search_result,
     parse_latlon_search_result,
     resolve_direct_to_target,
+    validate_overhead_switches,
     validate_proposal,
 )
 from jaime.brain import JaimeBrain
@@ -1518,9 +1519,54 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
         assert snap3.landing_lights_on is False
         assert snap3.seatbelts_on is False
         assert snap3.no_smoking_on is False
+        # Verify MSFS 2024 Input Events were used for cabin signs & overhead lights
+        assert monitor._sc is not None
+        ie_hashes = [h for h, _v in monitor._sc.input_event_history]  # type: ignore[attr-defined]
+        assert 0x2001 in ie_hashes and 0x2002 in ie_hashes
+        assert 0x1001 in ie_hashes
     finally:
         live.close()
         monitor.stop()
+
+
+def test_overhead_cabin_signs_legacy_fallback_and_input_event_readback_warning() -> None:
+    # 1. Legacy DLL (Input Events disabled) falls back cleanly to idempotent K-events
+    monitor_legacy = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor_legacy.start()
+    try:
+        assert monitor_legacy._sc is not None
+        monitor_legacy._sc._input_events_enabled = False  # type: ignore[attr-defined]
+        ap_legacy = AutopilotController(monitor=monitor_legacy, verify_delay_s=0.0)
+        cmd_on, err = validate_overhead_switches({"no_smoking": True, "seatbelts": True})
+        assert err is None and cmd_on is not None
+        res1 = ap_legacy.execute_overhead_switches(cmd_on)
+        assert res1.ok is True
+        snap1 = monitor_legacy.refresh_now()
+        assert snap1 is not None and snap1.no_smoking_on is True and snap1.seatbelts_on is True
+        # Repeating ON must not toggle back OFF
+        res2 = ap_legacy.execute_overhead_switches(cmd_on)
+        assert res2.ok is True
+        snap2 = monitor_legacy.refresh_now()
+        assert snap2 is not None and snap2.no_smoking_on is True and snap2.seatbelts_on is True
+    finally:
+        monitor_legacy.stop()
+
+    # 2. Input Event read-back mismatch must report warning (never false 'セットしました')
+    monitor_ie = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor_ie.start()
+    try:
+        assert monitor_ie._sc is not None
+        # Simulate a stuck cockpit switch where set_input_event does not move the B-var
+        monitor_ie._sc.set_input_event = lambda _h, _v: None  # type: ignore[method-assign]
+        ap_ie = AutopilotController(monitor=monitor_ie, verify_delay_s=0.0)
+        cmd_on, err = validate_overhead_switches({"no_smoking": True, "seatbelts": True})
+        assert err is None and cmd_on is not None
+        res = ap_ie.execute_overhead_switches(cmd_on)
+        assert res.ok is False
+        assert "禁煙サイン=OFF" in res.summary_ja
+        assert "シートベルトサイン=OFF" in res.summary_ja
+    finally:
+        monitor_ie.stop()
 
 
 

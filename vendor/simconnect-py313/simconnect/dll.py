@@ -46,6 +46,7 @@ def default_dll_search_paths() -> list[Path]:
             Path.cwd() / "lib" / "SimConnect.dll",
             Path.cwd() / "SimConnect.dll",
             Path(__file__).resolve().parent / "SimConnect.dll",
+            Path(r"C:\Program Files\LorbyAxisAndOhs_MSFS24\SimConnect.dll"),
         ]
     )
 
@@ -58,6 +59,15 @@ def default_dll_search_paths() -> list[Path]:
             seen.add(key)
             unique.append(p)
     return unique
+
+
+def _dll_supports_input_events(dll_file: Path) -> bool:
+    """Return True if a 64-bit SimConnect.dll exports the MSFS 2024 Input Events API."""
+    try:
+        data = dll_file.read_bytes()
+    except OSError:
+        return False
+    return b"SimConnect_EnumerateInputEvents" in data and b"SimConnect_SetInputEvent" in data
 
 
 def resolve_simconnect_dll_path(dll_path: str | os.PathLike[str] | None = None) -> Path:
@@ -82,9 +92,13 @@ def resolve_simconnect_dll_path(dll_path: str | os.PathLike[str] | None = None) 
         )
 
     searched = default_dll_search_paths()
-    for candidate in searched:
-        if candidate.is_file():
-            return candidate.resolve()
+    existing = [p for p in searched if p.is_file()]
+    if existing:
+        # Prefer an MSFS 2024 DLL that exports Input Events (needed for cockpit B-var switches like No Smoking / Seatbelts)
+        for candidate in existing:
+            if _dll_supports_input_events(candidate):
+                return candidate.resolve()
+        return existing[0].resolve()
 
     searched_list = "\n".join(f"  - {p}" for p in searched)
     raise FileNotFoundError(

@@ -77,6 +77,67 @@ class MockSimConnect:
             "SIM ON GROUND": 0,
         }
         self.event_history: list[tuple[str, int]] = []
+        self._input_events_enabled: bool = bool(kwargs.get("enable_input_events", True))
+        self._input_event_hashes: dict[str, int] = {
+            "LIGHTING_LANDING_1": 0x1001,
+            "LIGHTING_TAXI_1": 0x1002,
+            "LIGHTING_BEACON_1": 0x1003,
+            "LIGHTING_NAV_1": 0x1004,
+            "LIGHTING_STROBE_1": 0x1005,
+            "LIGHTING_WING_1": 0x1006,
+            "LIGHTING_LOGO_1": 0x1007,
+            "AIRLINER_NO_SMOKING": 0x2001,
+            "AIRLINER_SEATBELTS": 0x2002,
+        }
+        self._input_event_values: dict[int, float] = {
+            0x1001: 1.0,
+            0x1002: 0.0,
+            0x1003: 1.0,
+            0x1004: 1.0,
+            0x1005: 1.0,
+            0x1006: 0.0,
+            0x1007: 0.0,
+            0x2001: 0.0,
+            0x2002: 0.0,
+        }
+        self._ie_to_simvar: dict[int, str] = {
+            0x1001: "LIGHT LANDING",
+            0x1002: "LIGHT TAXI",
+            0x1003: "LIGHT BEACON",
+            0x1004: "LIGHT NAV",
+            0x1005: "LIGHT STROBE",
+            0x1006: "LIGHT WING",
+            0x1007: "LIGHT LOGO",
+            0x2001: "CABIN NO SMOKING ALERT SWITCH",
+            0x2002: "CABIN SEATBELTS ALERT SWITCH",
+        }
+        self.input_event_history: list[tuple[int, float | str]] = []
+
+    @property
+    def has_input_events(self) -> bool:
+        return self._input_events_enabled
+
+    def enumerate_input_events(self, timeout_seconds: float = 2.0) -> dict[str, int]:
+        if not self._input_events_enabled:
+            return {}
+        return dict(self._input_event_hashes)
+
+    def get_input_event(self, event_hash: int, timeout_seconds: float = 1.0) -> float | str | None:
+        if not self._input_events_enabled:
+            return None
+        return self._input_event_values.get(int(event_hash))
+
+    def set_input_event(self, event_hash: int, value: float | str) -> None:
+        if not self._input_events_enabled:
+            raise OSError("MockSimConnect Input Events disabled")
+        h = int(event_hash)
+        self.input_event_history.append((h, value))
+        if isinstance(value, (int, float)):
+            fval = float(value)
+            self._input_event_values[h] = fval
+            simvar = self._ie_to_simvar.get(h)
+            if simvar is not None:
+                self._overrides[simvar] = 1 if fval >= 0.5 else 0
 
     def __enter__(self) -> "MockSimConnect":
         return self

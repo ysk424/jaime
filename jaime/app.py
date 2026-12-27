@@ -151,7 +151,14 @@ def run_jaime(args: argparse.Namespace) -> int:
     print("========================================================================")
     print("  副操縦士 Jaime Sommers（ジェイミー） 起動")
     print("========================================================================")
-    print(f"SimConnect  : {'MOCK' if args.mock else ('接続済' if monitor.connected else '待機中（MSFS起動で自動接続）')}")
+    if args.mock:
+        sc_status = "MOCK"
+    elif monitor.connected:
+        ie_tag = "InputEvents対応" if monitor.has_input_events else "標準K-Eventのみ"
+        sc_status = f"接続済（{ie_tag}）"
+    else:
+        sc_status = "待機中（MSFS起動で自動接続）"
+    print(f"SimConnect  : {sc_status}")
     if plan is not None:
         src_labels = {
             "simconnect": "SimConnect自動取得",

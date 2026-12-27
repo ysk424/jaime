@@ -516,17 +516,33 @@ class AutopilotController:
         )
 
     def execute_overhead_switches(self, cmd: OverheadSwitchCommand) -> ExecutionResult:
-        """Immediately set overhead lights, No Smoking, and Seatbelt switches with read-back verification."""
+        """Immediately set overhead lights, No Smoking, and Seatbelt switches with read-back verification.
+
+        Prefers MSFS 2024 SimConnect Input Events (B-vars such as AIRLINER_NO_SMOKING, AIRLINER_SEATBELTS,
+        LIGHTING_LANDING_1, etc.) so 3D cockpit overhead switches and cabin signs actuate reliably; falls back
+        to standard SimConnect K-events on legacy aircraft or older SimConnect.dll builds.
+        """
         if cmd.is_empty():
             return ExecutionResult(ok=False, summary_ja="操作するスイッチが指定されていません。")
 
-        # Refresh current state first so toggle-only events are idempotent (never invert an already-matching switch)
+        # Refresh current state first so toggle-only fallback events remain idempotent
         before = self.monitor.refresh_now(timeout_s=1.5) or self.monitor.get_snapshot()
 
-        for field_name, evt_name, is_set_event, snap_attr, _label in _OVERHEAD_SWITCH_SPECS:
+        # Preload aircraft Input Events if supported by the loaded SimConnect.dll
+        if self.monitor.has_input_events:
+            self.monitor.list_input_events(refresh=False, timeout_s=1.5)
+
+        used_input_events: dict[str, tuple[str, int]] = {}
+        for field_name, evt_name, is_set_event, snap_attr, _label, ie_candidates in _OVERHEAD_SWITCH_SPECS:
             desired = getattr(cmd, field_name)
             if desired is None:
                 continue
+
+            ie_match = self.monitor.resolve_input_event(ie_candidates) if ie_candidates else None
+            if ie_match is not None and self.monitor.set_input_event_value(ie_match[1], 1.0 if desired else 0.0):
+                used_input_events[field_name] = ie_match
+                continue
+
             if is_set_event:
                 self.monitor.send_event(evt_name, 1 if desired else 0)
             else:
@@ -545,10 +561,17 @@ class AutopilotController:
             )
 
         warnings: list[str] = []
-        for field_name, _evt_name, _is_set, snap_attr, label in _OVERHEAD_SWITCH_SPECS:
+        for field_name, _evt_name, _is_set, snap_attr, label, _ie_candidates in _OVERHEAD_SWITCH_SPECS:
             desired = getattr(cmd, field_name)
             if desired is None:
                 continue
+            if field_name in used_input_events:
+                ie_val = self.monitor.get_input_event_value(used_input_events[field_name][1], timeout_s=1.0)
+                if ie_val is not None:
+                    actual_on = ie_val >= 0.5
+                    if actual_on != bool(desired):
+                        warnings.append(f"{label}={'ON' if actual_on else 'OFF'}")
+                    continue
             actual = getattr(after, snap_attr, None)
             if actual is not None and bool(actual) != bool(desired):
                 warnings.append(f"{label}={'ON' if actual else 'OFF'}")
@@ -567,17 +590,38 @@ class AutopilotController:
         )
 
 
-_OVERHEAD_SWITCH_SPECS: tuple[tuple[str, str, bool, str, str], ...] = (
-    ("landing_lights", "LANDING_LIGHTS_SET", True, "landing_lights_on", "着陸灯"),
-    ("taxi_lights", "TAXI_LIGHTS_SET", True, "taxi_lights_on", "タキシング灯"),
-    ("beacon_lights", "BEACON_LIGHTS_SET", True, "beacon_lights_on", "ビーコンライト"),
-    ("nav_lights", "NAV_LIGHTS_SET", True, "nav_lights_on", "ナビライト"),
-    ("strobe_lights", "STROBES_SET", True, "strobe_lights_on", "ストロボライト"),
-    ("recognition_lights", "TOGGLE_RECOGNITION_LIGHTS", False, "recognition_lights_on", "レコグニションライト"),
-    ("wing_lights", "TOGGLE_WING_LIGHTS", False, "wing_lights_on", "ウィングライト"),
-    ("logo_lights", "TOGGLE_LOGO_LIGHTS", False, "logo_lights_on", "ロゴライト"),
-    ("no_smoking", "CABIN_NO_SMOKING_ALERT_SWITCH_TOGGLE", False, "no_smoking_on", "禁煙サイン"),
-    ("seatbelts", "CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE", False, "seatbelts_on", "シートベルトサイン"),
+_OVERHEAD_SWITCH_SPECS: tuple[tuple[str, str, bool, str, str, tuple[str, ...]], ...] = (
+    ("landing_lights", "LANDING_LIGHTS_SET", True, "landing_lights_on", "着陸灯", ("LIGHTING_LANDING_1", "LIGHTING_LANDING")),
+    ("taxi_lights", "TAXI_LIGHTS_SET", True, "taxi_lights_on", "タキシング灯", ("LIGHTING_TAXI_1", "LIGHTING_TAXI")),
+    ("beacon_lights", "BEACON_LIGHTS_SET", True, "beacon_lights_on", "ビーコンライト", ("LIGHTING_BEACON_1", "LIGHTING_BEACON")),
+    ("nav_lights", "NAV_LIGHTS_SET", True, "nav_lights_on", "ナビライト", ("LIGHTING_NAV_1", "LIGHTING_NAV")),
+    ("strobe_lights", "STROBES_SET", True, "strobe_lights_on", "ストロボライト", ("LIGHTING_STROBE_1", "LIGHTING_STROBE")),
+    (
+        "recognition_lights",
+        "TOGGLE_RECOGNITION_LIGHTS",
+        False,
+        "recognition_lights_on",
+        "レコグニションライト",
+        ("LIGHTING_RECOGNITION_1", "LIGHTING_RECOGNITION"),
+    ),
+    ("wing_lights", "TOGGLE_WING_LIGHTS", False, "wing_lights_on", "ウィングライト", ("LIGHTING_WING_1", "LIGHTING_WING")),
+    ("logo_lights", "TOGGLE_LOGO_LIGHTS", False, "logo_lights_on", "ロゴライト", ("LIGHTING_LOGO_1", "LIGHTING_LOGO")),
+    (
+        "no_smoking",
+        "CABIN_NO_SMOKING_ALERT_SWITCH_TOGGLE",
+        False,
+        "no_smoking_on",
+        "禁煙サイン",
+        ("AIRLINER_NO_SMOKING", "PASSENGER_NO_SMOKING", "CABIN_NO_SMOKING", "NO_SMOKING"),
+    ),
+    (
+        "seatbelts",
+        "CABIN_SEATBELTS_ALERT_SWITCH_TOGGLE",
+        False,
+        "seatbelts_on",
+        "シートベルトサイン",
+        ("AIRLINER_SEATBELTS", "PASSENGER_SEATBELTS", "CABIN_SEATBELTS", "SEATBELTS"),
+    ),
 )
 
 
@@ -601,7 +645,7 @@ class OverheadSwitchCommand:
 
     def summary_ja(self) -> str:
         parts: list[str] = []
-        for field_name, _evt, _is_set, _attr, label in _OVERHEAD_SWITCH_SPECS:
+        for field_name, _evt, _is_set, _attr, label, _ie_candidates in _OVERHEAD_SWITCH_SPECS:
             val = getattr(self, field_name)
             if val is not None:
                 parts.append(f"{label}{'オン' if val else 'オフ'}")

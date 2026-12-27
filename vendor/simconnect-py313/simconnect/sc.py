@@ -3,7 +3,8 @@ from __future__ import annotations
 import itertools
 import logging
 import os
-from ctypes import POINTER, byref, c_void_p, cast, sizeof
+import struct
+from ctypes import POINTER, addressof, byref, c_char, c_double, c_void_p, cast, create_string_buffer, sizeof
 from pathlib import Path
 from time import sleep, time
 from typing import Any
@@ -12,16 +13,21 @@ from .datadef import DataDefinition, SimData, SimDataHandler, SimVarsSpec, _norm
 from .dll import load_simconnect_dll
 from .receiver import Receiver, ReceiverInstance, _default_receivers
 from .scdefs import (
+    DATA_INPUT_EVENT_DESCRIPTOR,
     DATA_REQUEST_FLAG_CHANGED,
     DATA_REQUEST_FLAG_TAGGED,
     DWORD,
     EVENT_FLAG_GROUPID_IS_PRIORITY,
     GROUP_PRIORITY_HIGHEST,
     HANDLE,
+    INPUT_EVENT_TYPE_STRING,
     OBJECT_ID_USER,
     PERIOD_ONCE,
     PERIOD_SECOND,
     RECV,
+    RECV_ENUMERATE_INPUT_EVENTS,
+    RECV_FACILITIES_LIST,
+    RECV_GET_INPUT_EVENT,
     DispatchProc,
     _decls,
 )
@@ -225,3 +231,97 @@ class SimConnect:
             GROUP_PRIORITY_HIGHEST,
             EVENT_FLAG_GROUPID_IS_PRIORITY,
         )
+
+    @property
+    def has_input_events(self) -> bool:
+        """True if the loaded SimConnect.dll supports the MSFS 2024 Input Events API."""
+        decls = self.__dict__.get("_decls") or {}
+        return all(k in decls for k in ("EnumerateInputEvents", "GetInputEvent", "SetInputEvent"))
+
+    def enumerate_input_events(self, timeout_seconds: float = 2.0) -> dict[str, int]:
+        """Enumerate all Input Events exposed by the currently loaded aircraft as {Name: Hash}."""
+        if not self.has_input_events:
+            return {}
+        req_id = next(self._reqid_iter)
+        events: dict[str, int] = {}
+        done = False
+        header_sz = sizeof(RECV_FACILITIES_LIST)
+        entry_sz = sizeof(DATA_INPUT_EVENT_DESCRIPTOR)
+
+        def _on_enum(recv: RECV_ENUMERATE_INPUT_EVENTS) -> bool:
+            nonlocal done
+            if recv.dwRequestID != req_id:
+                return False
+            total_sz = int(recv.dwSize)
+            arr_sz = int(recv.dwArraySize)
+            if total_sz > header_sz and arr_sz > 0:
+                buf = bytes((c_char * total_sz).from_address(addressof(recv)))
+                payload = buf[header_sz:]
+                max_items = min(arr_sz, len(payload) // entry_sz)
+                for i in range(max_items):
+                    chunk = payload[i * entry_sz : (i + 1) * entry_sz]
+                    name = chunk[:64].split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+                    hval = struct.unpack_from("<Q", chunk, 64)[0]
+                    if name:
+                        events[name] = hval
+            entry_no = int(recv.dwEntryNumber)
+            out_of = int(recv.dwOutOf)
+            if out_of <= 0 or entry_no + 1 >= out_of:
+                done = True
+            return True
+
+        rx = self.add_receiver(RECV_ENUMERATE_INPUT_EVENTS, _on_enum)
+        try:
+            self.EnumerateInputEvents(req_id)
+            tmax = time() + max(0.2, float(timeout_seconds or 2.0))
+            while not done:
+                remaining = tmax - time()
+                if remaining <= 0 or not self.receive(remaining):
+                    break
+        finally:
+            self.remove_receiver(rx)
+        return events
+
+    def get_input_event(self, event_hash: int, timeout_seconds: float = 1.0) -> float | str | None:
+        """Read the current value of an aircraft Input Event (B-var) by its 64-bit hash."""
+        if not self.has_input_events:
+            return None
+        req_id = next(self._reqid_iter)
+        result: list[float | str] = []
+
+        def _on_get(recv: RECV_GET_INPUT_EVENT) -> bool:
+            if recv.dwRequestID != req_id:
+                return False
+            if int(recv.eType) == INPUT_EVENT_TYPE_STRING:
+                total_sz = int(recv.dwSize)
+                if total_sz > 20:
+                    buf = bytes((c_char * total_sz).from_address(addressof(recv)))
+                    raw_s = buf[20:].split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+                    result.append(raw_s)
+            else:
+                result.append(float(recv.Value))
+            return True
+
+        rx = self.add_receiver(RECV_GET_INPUT_EVENT, _on_get)
+        try:
+            self.GetInputEvent(req_id, int(event_hash))
+            tmax = time() + max(0.1, float(timeout_seconds or 1.0))
+            while not result:
+                remaining = tmax - time()
+                if remaining <= 0 or not self.receive(remaining):
+                    break
+        finally:
+            self.remove_receiver(rx)
+        return result[0] if result else None
+
+    def set_input_event(self, event_hash: int, value: float | str) -> None:
+        """Write a numeric (double) or string value to an aircraft Input Event (B-var) by its 64-bit hash."""
+        if not self.has_input_events:
+            raise OSError("Loaded SimConnect.dll does not support MSFS 2024 Input Events.")
+        if isinstance(value, str):
+            raw = value.encode("utf-8") + b"\x00"
+            buf = create_string_buffer(raw)
+            self.SetInputEvent(int(event_hash), len(raw), cast(buf, c_void_p))
+        else:
+            val = c_double(float(value))
+            self.SetInputEvent(int(event_hash), sizeof(val), cast(byref(val), c_void_p))

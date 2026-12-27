@@ -58,6 +58,22 @@ def test_default_search_paths_include_msfs2024_sdk(monkeypatch: pytest.MonkeyPat
     assert any("MSFS 2024 SDK" in p for p in paths)
 
 
+def test_resolve_dll_prefers_msfs2024_input_event_capable_dll(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import simconnect.dll as dll_mod
+
+    legacy_dll = tmp_path / "legacy" / "SimConnect.dll"
+    modern_dll = tmp_path / "modern" / "SimConnect.dll"
+    legacy_dll.parent.mkdir()
+    modern_dll.parent.mkdir()
+    legacy_dll.write_bytes(b"MZ_LEGACY_SIMCONNECT")
+    modern_dll.write_bytes(b"MZ_MSFS2024_SimConnect_EnumerateInputEvents_SimConnect_SetInputEvent")
+
+    monkeypatch.delenv(SIMCONNECT_DLL_ENV, raising=False)
+    monkeypatch.setattr(dll_mod, "default_dll_search_paths", lambda: [legacy_dll, modern_dll])
+
+    assert resolve_simconnect_dll_path() == modern_dll.resolve()
+
+
 def test_pe_architecture_detection_blocks_32bit_on_64bit_python(tmp_path: Path) -> None:
     dll32 = tmp_path / "SimConnect32.dll"
     dll64 = tmp_path / "SimConnect64.dll"
