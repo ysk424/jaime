@@ -476,12 +476,14 @@ class ApproachAssistant:
         gear_height_ft: float = PC12_GEAR_HEIGHT_FT,
         on_status: Callable[[str], None] | None = None,
         audio_player: Callable[[np.ndarray, int], None] | None = None,
+        is_suppressed: Callable[[], bool] | None = None,
     ):
         self.monitor = monitor
         self.airport_db = airport_db
         self.runway_db = runway_db
         self.gear_height_ft = gear_height_ft
         self._on_status = on_status
+        self._is_suppressed = is_suppressed
         self.voice = ApproachVoicePlayer(
             voices_dir=voices_dir,
             on_log=on_status,
@@ -531,6 +533,8 @@ class ApproachAssistant:
         fallback_elevation_ft: float | None = None,
     ) -> tuple[RunwayTarget | None, str | None]:
         """Resolve runway parameters and start high-rate approach monitoring."""
+        if self._is_suppressed is not None and self._is_suppressed():
+            return None, "モードスイッチが17（自動通知オフ）のため進入補助を開始できません。スイッチを18または19に切り替えてください。"
         snap = snapshot or self.monitor.get_snapshot()
         target, err = resolve_runway_target(
             airport_query,

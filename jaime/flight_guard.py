@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from enum import Enum
 import threading
 
 from .approach import ApproachVoicePlayer
@@ -28,6 +29,36 @@ DEFAULT_COOLDOWN_S = 18.0
 STALL_COOLDOWN_S = 8.0
 
 
+class AircraftGuardProfile(str, Enum):
+    """Telemetry auto-warning profile selected by the MOZA MTQ rotary switch (Buttons 17-21)."""
+
+    OFF = "off"  # Button 17: silence all telemetry-driven auto callouts
+    UNKNOWN = "unknown"  # Button 18 (and reserved 20/21): aircraft-agnostic MSFS common alarms only
+    PC12 = "pc12"  # Button 19: Pilatus PC-12 NGX (common alarms + PC-12 flap Vfe limits)
+
+
+PROFILE_LABELS_JA: dict[AircraftGuardProfile, str] = {
+    AircraftGuardProfile.OFF: "OFF（自動通知停止）",
+    AircraftGuardProfile.UNKNOWN: "Unknown（共通アラームのみ）",
+    AircraftGuardProfile.PC12: "PC-12 NGX",
+}
+
+MOZA_MODE_SWITCH_MAP: dict[int, AircraftGuardProfile] = {
+    17: AircraftGuardProfile.OFF,
+    18: AircraftGuardProfile.UNKNOWN,
+    19: AircraftGuardProfile.PC12,
+    20: AircraftGuardProfile.UNKNOWN,  # Reserved for future aircraft profile
+    21: AircraftGuardProfile.UNKNOWN,  # Reserved for future aircraft profile
+}
+
+
+def profile_for_mode_button(button: int | None) -> AircraftGuardProfile:
+    """Map a MOZA MTQ rotary switch button (17-21) to its guard profile (defaults safely to UNKNOWN)."""
+    if button is None:
+        return AircraftGuardProfile.UNKNOWN
+    return MOZA_MODE_SWITCH_MAP.get(int(button), AircraftGuardProfile.UNKNOWN)
+
+
 class FlightGuard:
     """Monitors live telemetry continuously and warns Captain before MSFS 2024 Career Mode penalties trigger."""
 
@@ -37,6 +68,7 @@ class FlightGuard:
         voice: ApproachVoicePlayer,
         *,
         enabled: bool = True,
+        profile: AircraftGuardProfile = AircraftGuardProfile.PC12,
         cooldown_s: float = DEFAULT_COOLDOWN_S,
         on_status: Callable[[str], None] | None = None,
     ):
@@ -47,6 +79,7 @@ class FlightGuard:
 
         self._lock = threading.Lock()
         self._enabled = enabled
+        self._profile = profile
         self._running = False
         self._last_fired: dict[str, float] = {}
         self._bank_over_since: float | None = None
@@ -62,8 +95,25 @@ class FlightGuard:
         with self._lock:
             return self._enabled
 
+    @property
+    def profile(self) -> AircraftGuardProfile:
+        with self._lock:
+            return self._profile
+
+    @property
+    def is_monitoring(self) -> bool:
+        with self._lock:
+            return self._enabled and self._profile != AircraftGuardProfile.OFF
+
     def status_summary_ja(self) -> str:
-        return "監視中（10,000ft 250kt・高度別Vmo・フラップ速度・急バンク・着陸灯）" if self.enabled else "停止中"
+        with self._lock:
+            if not self._enabled:
+                return "停止中（音声指示により停止）"
+            if self._profile == AircraftGuardProfile.OFF:
+                return "停止中（モードスイッチ: OFF）"
+            if self._profile == AircraftGuardProfile.PC12:
+                return "監視中 [PC-12 NGX]（10,000ft 250kt・高度別Vmo・PC-12フラップ速度・急バンク・着陸灯）"
+            return "監視中 [Unknown/共通]（10,000ft 250kt・高度別Vmo・急バンク・着陸灯 / PC-12固有除外）"
 
     def start(self) -> None:
         with self._lock:
@@ -86,6 +136,26 @@ class FlightGuard:
         self._emit_status(f"[FLIGHT GUARD] 常時フライト監視を{'再開' if enabled else '停止'}しました")
         return self._enabled
 
+    def set_profile(
+        self,
+        profile: AircraftGuardProfile,
+        *,
+        button: int | None = None,
+        silent: bool = False,
+    ) -> AircraftGuardProfile:
+        with self._lock:
+            self._profile = profile
+            if profile == AircraftGuardProfile.OFF:
+                self._bank_over_since = None
+                self._prev_alt_msl_ft = None
+                self._landing_light_checked = False
+        if not silent:
+            label = PROFILE_LABELS_JA.get(profile, profile.value)
+            reserved_note = "（予約枠・暫定で共通アラームのみ）" if button in (20, 21) else ""
+            btn_prefix = f"Button {button} -> " if button is not None else ""
+            self._emit_status(f"[MODE SW ] {btn_prefix}{label}{reserved_note}")
+        return profile
+
     def reset_for_mission(self) -> None:
         with self._lock:
             self._last_fired.clear()
@@ -106,9 +176,10 @@ class FlightGuard:
         emitted: list[str] = []
 
         with self._lock:
-            if not self._enabled or not snap.connected:
+            if not self._enabled or self._profile == AircraftGuardProfile.OFF or not snap.connected:
                 return emitted
 
+            profile = self._profile
             now_ts = snap.timestamp
             if snap.on_ground:
                 self._bank_over_since = None
@@ -142,8 +213,8 @@ class FlightGuard:
                     if self._can_fire("warn_vmo", now_ts):
                         emitted.append("warn_vmo")
 
-            # 3. Flaps overspeed pre-warning (PC-12 Vfe limits: 15 deg -> 165 kt, 30/40 deg -> 130 kt)
-            if snap.flaps_pct >= 5.0:
+            # 3. Flaps overspeed pre-warning (PC-12 profile only: Flaps 15 = 165 kt, Flaps 30/40 = 130 kt)
+            if profile == AircraftGuardProfile.PC12 and snap.flaps_pct >= 5.0:
                 flap_warn_kt = PC12_FLAPS_HIGH_WARN_KT if snap.flaps_pct > 50.0 else PC12_FLAPS_LOW_WARN_KT
                 if ias >= flap_warn_kt:
                     if self._can_fire("warn_flaps_speed", now_ts):
@@ -159,7 +230,7 @@ class FlightGuard:
             else:
                 self._bank_over_since = None
 
-            # 5. Descending through 10,000 ft MSL -> landing lights check
+            # 5. Descending through 10,000 ft MSL -> landing lights check (read-only warning)
             prev_alt = self._prev_alt_msl_ft
             self._prev_alt_msl_ft = alt
             if alt > BELOW_10K_ALT_FT + 300.0:

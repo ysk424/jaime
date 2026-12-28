@@ -62,7 +62,7 @@ JAIME_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSFS 202
 3. 【グラスコックピット（テレメトリー）】毎ターン添付されるリアルタイム計器データ。高度・速度・方位・位置・NAV1周波数・AP状態などを尋ねられたら、この実測値に基づいて正確に答えてください。
 4. 【実行できる操作（即実行・復唱不要：オートパイロット・NAV1/ILS 周波数・オーバーヘッドのライト＆禁煙／シートベルトサイン）】
    - 復唱や確認は不要です。機長からオートパイロットの設定変更（ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター）や NAV1/ILS 周波数（数値指定）・コース変更を指示されたら、直ちに set_autopilot_actions ツールを呼び出して実行してください。
-   - 着陸灯・タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、直ちに set_lights_and_cabin_signs ツールを呼び出してください。
+   - タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、直ちに set_lights_and_cabin_signs ツールを呼び出してください。着陸灯のON/OFF操作は機長が手動で行うためジェイミーからは操作しません（頼まれたら手動操作の設定である旨を短く伝えてください）。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
    - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように周波数を言わずに頼まれた場合は、メモに該当ILS周波数があれば set_autopilot_actions、無ければ set_ils_for_runway ツールを呼び出してください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、直ちに direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
@@ -165,13 +165,13 @@ def _build_tools_schema() -> list[dict[str, Any]]:
         {
             "name": "set_lights_and_cabin_signs",
             "description": (
-                "Immediately switch overhead lights (landing, taxi, beacon, nav, strobe, recognition, wing, logo) "
-                "and cabin signs (No Smoking, Seatbelts) ON or OFF without asking for confirmation."
+                "Immediately switch overhead lights (taxi, beacon, nav, strobe, recognition, wing, logo — "
+                "excluding landing lights, which are manual-only) and cabin signs (No Smoking, Seatbelts) ON or OFF "
+                "without asking for confirmation."
             ),
             "parameters": {
                 "type": "OBJECT",
                 "properties": {
-                    "landing_lights": {"type": "BOOLEAN", "description": "Landing lights ON (true) or OFF (false)."},
                     "taxi_lights": {"type": "BOOLEAN", "description": "Taxi lights ON (true) or OFF (false)."},
                     "beacon_lights": {"type": "BOOLEAN", "description": "Beacon lights ON (true) or OFF (false)."},
                     "nav_lights": {"type": "BOOLEAN", "description": "Navigation lights ON (true) or OFF (false)."},

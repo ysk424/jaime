@@ -1439,6 +1439,93 @@ def test_flight_guard_career_mode_warnings_cooldown_and_toggle(tmp_path: Path) -
         monitor.stop()
 
 
+def test_moza_rotary_mode_switch_profiles_and_approach_suppression(tmp_path: Path) -> None:
+    from jaime.airports import RunwayDatabase
+    from jaime.approach import ApproachAssistant, ApproachVoicePlayer
+    from jaime.flight_guard import AircraftGuardProfile, FlightGuard, profile_for_mode_button
+    from jaime.ptt import DEFAULT_MODE_BUTTONS, select_rotary_button
+
+    assert DEFAULT_MODE_BUTTONS == (17, 18, 19, 20, 21)
+    assert profile_for_mode_button(17) == AircraftGuardProfile.OFF
+    assert profile_for_mode_button(18) == AircraftGuardProfile.UNKNOWN
+    assert profile_for_mode_button(19) == AircraftGuardProfile.PC12
+    assert profile_for_mode_button(20) == AircraftGuardProfile.UNKNOWN
+    assert profile_for_mode_button(21) == AircraftGuardProfile.UNKNOWN
+    assert profile_for_mode_button(None) == AircraftGuardProfile.UNKNOWN
+
+    assert select_rotary_button({19, 22, 26}, DEFAULT_MODE_BUTTONS) == 19
+    assert select_rotary_button({22, 26}, DEFAULT_MODE_BUTTONS) is None
+    assert select_rotary_button({18, 19}, DEFAULT_MODE_BUTTONS) is None
+
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(SAMPLE_OURAIRPORTS_CSV, encoding="utf-8")
+    rwy_csv = tmp_path / "runways.csv"
+    rwy_csv.write_text(SAMPLE_OURAIRPORTS_RUNWAYS_CSV, encoding="utf-8")
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    voice = ApproachVoicePlayer(voices_dir=tmp_path / "empty")
+    guard = FlightGuard(monitor=monitor, voice=voice, enabled=True, profile=AircraftGuardProfile.UNKNOWN, cooldown_s=5.0)
+    assistant = ApproachAssistant(
+        monitor=monitor,
+        airport_db=AirportDatabase(cache_path=apt_csv, allow_network=False),
+        runway_db=RunwayDatabase(cache_path=rwy_csv, allow_network=False),
+        voices_dir=tmp_path / "empty",
+        is_suppressed=lambda: guard.profile == AircraftGuardProfile.OFF,
+    )
+
+    def _air_snap(
+        *,
+        alt: float = 8000.0,
+        ias: float = 180.0,
+        barber: float = 236.0,
+        flaps: float = 0.0,
+        bank: float = 0.0,
+        ldg_light: bool = True,
+        ts: float = 100.0,
+    ) -> TelemetrySnapshot:
+        return TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "Generic Aircraft",
+                "PLANE ALTITUDE": alt,
+                "AIRSPEED INDICATED": ias,
+                "AIRSPEED BARBER POLE": barber,
+                "FLAPS HANDLE PERCENT": flaps,
+                "PLANE BANK DEGREES": bank,
+                "LIGHT LANDING": 1 if ldg_light else 0,
+                "SIM ON GROUND": 0,
+            },
+            ts=ts,
+        )
+
+    try:
+        # 1. Button 18 (UNKNOWN): PC-12 flap limit MUST NOT fire, while common alarms + landing lights warning DO fire
+        assert guard.on_snapshot(_air_snap(alt=4000.0, ias=165.0, barber=250.0, flaps=35.0, ts=10.0)) == []
+        assert guard.on_snapshot(_air_snap(alt=8500.0, ias=242.0, barber=280.0, ts=20.0)) == ["warn_speed_250"]
+        assert guard.on_snapshot(_air_snap(alt=20000.0, ias=220.0, barber=225.0, ts=30.0)) == ["warn_vmo"]
+        assert guard.on_snapshot(_air_snap(alt=10500.0, ias=200.0, ldg_light=False, ts=40.0)) == []
+        assert guard.on_snapshot(_air_snap(alt=9900.0, ias=200.0, ldg_light=False, ts=42.0)) == ["warn_landing_lights"]
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=50.0)) == []
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=52.0)) == ["warn_bank"]
+
+        # 2. Button 19 (PC12): PC-12 flap speed limit fires again
+        guard.set_profile(AircraftGuardProfile.PC12, button=19)
+        assert guard.on_snapshot(_air_snap(alt=4000.0, ias=165.0, barber=250.0, flaps=35.0, ts=60.0)) == [
+            "warn_flaps_speed"
+        ]
+
+        # 3. Button 17 (OFF): silences ALL telemetry warnings AND blocks ApproachAssistant.start()
+        guard.set_profile(AircraftGuardProfile.OFF, button=17)
+        assert guard.on_snapshot(_air_snap(alt=8500.0, ias=260.0, barber=250.0, flaps=100.0, ts=70.0)) == []
+        target, err = assistant.start("LFLJ", "04")
+        assert target is None and err is not None and "17" in err
+    finally:
+        assistant.close()
+        guard.stop()
+        voice.stop()
+        monitor.stop()
+
+
 def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
     monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
     monitor.start()
@@ -1447,30 +1534,38 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
     rest = JaimeBrain(api_key="dummy", autopilot=ap)
     try:
         logs: list[str] = []
-        # 1. Turn multiple overhead lights + No Smoking + Seatbelts ON via Live tool
+        # 1. Landing lights ONLY must be rejected as manual-only (never written to MSFS)
+        cmd_ldg, err_ldg = validate_overhead_switches({"landing_lights": True})
+        assert cmd_ldg is None and err_ldg is not None and "手動" in err_ldg
+
+        # 2. Turn multiple overhead lights + No Smoking + Seatbelts ON via Live tool
+        # (even if landing_lights is passed along, it MUST be ignored and untouched)
+        snap0 = monitor.refresh_now()
+        assert snap0 is not None
         resp1, _ = asyncio.run(
             live._handle_tool_call(
                 {
                     "id": "ov1",
                     "name": "set_lights_and_cabin_signs",
                     "args": {
-                        "landing_lights": True,
+                        "landing_lights": not bool(snap0.landing_lights_on),
                         "taxi_lights": True,
                         "strobe_lights": False,
                         "no_smoking": True,
                         "seatbelts": True,
                     },
                 },
-                monitor.refresh_now(),
+                snap0,
                 None,
                 logs,
             )
         )
         assert resp1["status"] == "executed_ok"
         assert "禁煙サインオン" in resp1["summary"] and "シートベルトサインオン" in resp1["summary"]
+        assert "着陸灯" not in resp1["summary"]
         snap1 = monitor.refresh_now()
         assert snap1 is not None
-        assert snap1.landing_lights_on is True
+        assert snap1.landing_lights_on == snap0.landing_lights_on
         assert snap1.taxi_lights_on is True
         assert snap1.strobe_lights_on is False
         assert snap1.no_smoking_on is True
@@ -1478,7 +1573,7 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
         assert "禁煙=ON" in snap1.to_glass_cockpit_text()
         assert "シートベルト=ON" in snap1.to_glass_cockpit_text()
 
-        # 2. Calling seatbelts=True & no_smoking=True AGAIN must stay ON (idempotent toggle protection!)
+        # 3. Calling seatbelts=True & no_smoking=True AGAIN must stay ON (idempotent toggle protection!)
         resp2, _ = asyncio.run(
             live._handle_tool_call(
                 {
@@ -1495,7 +1590,7 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
         snap2 = monitor.refresh_now()
         assert snap2 is not None and snap2.no_smoking_on is True and snap2.seatbelts_on is True
 
-        # 3. Turn them OFF via REST tool
+        # 4. Turn them OFF via REST tool
         rest._post_gemini = lambda _m, _p: {  # type: ignore[method-assign]
             "candidates": [
                 {
@@ -1504,7 +1599,7 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
                             {
                                 "functionCall": {
                                     "name": "set_lights_and_cabin_signs",
-                                    "args": {"landing_lights": False, "seatbelts": False, "no_smoking": False},
+                                    "args": {"taxi_lights": False, "seatbelts": False, "no_smoking": False},
                                 }
                             }
                         ]
@@ -1512,18 +1607,18 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
                 }
             ]
         }
-        t_rest = rest.handle_user_parts([{"text": "着陸灯とシートベルトと禁煙オフ"}], snap2, None)
+        t_rest = rest.handle_user_parts([{"text": "タキシング灯とシートベルトと禁煙オフ"}], snap2, None)
         assert "セットしました" in t_rest.reply_text
         snap3 = monitor.refresh_now()
         assert snap3 is not None
-        assert snap3.landing_lights_on is False
+        assert snap3.taxi_lights_on is False
         assert snap3.seatbelts_on is False
         assert snap3.no_smoking_on is False
-        # Verify MSFS 2024 Input Events were used for cabin signs & overhead lights
+        # Verify MSFS 2024 Input Events were used for cabin signs & taxi lights (and NOT landing lights 0x1001)
         assert monitor._sc is not None
         ie_hashes = [h for h, _v in monitor._sc.input_event_history]  # type: ignore[attr-defined]
         assert 0x2001 in ie_hashes and 0x2002 in ie_hashes
-        assert 0x1001 in ie_hashes
+        assert 0x1001 not in ie_hashes
     finally:
         live.close()
         monitor.stop()

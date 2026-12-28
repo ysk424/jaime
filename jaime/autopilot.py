@@ -591,7 +591,6 @@ class AutopilotController:
 
 
 _OVERHEAD_SWITCH_SPECS: tuple[tuple[str, str, bool, str, str, tuple[str, ...]], ...] = (
-    ("landing_lights", "LANDING_LIGHTS_SET", True, "landing_lights_on", "着陸灯", ("LIGHTING_LANDING_1", "LIGHTING_LANDING")),
     ("taxi_lights", "TAXI_LIGHTS_SET", True, "taxi_lights_on", "タキシング灯", ("LIGHTING_TAXI_1", "LIGHTING_TAXI")),
     ("beacon_lights", "BEACON_LIGHTS_SET", True, "beacon_lights_on", "ビーコンライト", ("LIGHTING_BEACON_1", "LIGHTING_BEACON")),
     ("nav_lights", "NAV_LIGHTS_SET", True, "nav_lights_on", "ナビライト", ("LIGHTING_NAV_1", "LIGHTING_NAV")),
@@ -627,9 +626,8 @@ _OVERHEAD_SWITCH_SPECS: tuple[tuple[str, str, bool, str, str, tuple[str, ...]], 
 
 @dataclass(frozen=True)
 class OverheadSwitchCommand:
-    """Validated overhead panel switch bundle (lights, No Smoking, and Seatbelt signs)."""
+    """Validated overhead panel switch bundle (lights excluding manual-only landing lights, No Smoking, Seatbelts)."""
 
-    landing_lights: bool | None = None
     taxi_lights: bool | None = None
     beacon_lights: bool | None = None
     nav_lights: bool | None = None
@@ -660,5 +658,7 @@ def validate_overhead_switches(raw_args: dict[str, Any]) -> tuple[OverheadSwitch
         kwargs[field_name] = bool(val) if val is not None else None
     cmd = OverheadSwitchCommand(**kwargs)
     if cmd.is_empty():
+        if raw_args.get("landing_lights") is not None:
+            return None, "着陸灯はジェイミーからは操作しない設定です。機長が手動で操作してください。"
         return None, "操作するライトまたはキャビンサインを指定してください。"
     return cmd, None

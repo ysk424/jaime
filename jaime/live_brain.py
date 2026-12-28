@@ -67,7 +67,7 @@ JAIME_LIVE_SYSTEM_PROMPT = """あなたは Microsoft Flight Simulator 2024（MSF
 4. 【実行できる操作（即実行・復唱不要：オートパイロット・NAV1/ILS 周波数・オーバーヘッドのライト＆禁煙／シートベルトサイン）】
    - 復唱して確認を求める必要はありません。指示を受けたら直ちにツールを呼んで実行してください。
    - ヘディング・高度・VS・HDG/ALT/VS/NAV/APRモード・APマスター・NAV1/ILS周波数（数値指定）・コース変更を指示されたら、即座に set_autopilot_actions ツールを呼び出してください（メモに書いてあるILS周波数やコースのセット依頼も同様に即実行してください）。
-   - 着陸灯・タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、即座に set_lights_and_cabin_signs ツールを呼び出してください（「離陸ライトセット」「着陸準備のライト」「シートベルトと禁煙オン」など複数同時も1回で実行できます）。
+   - タキシング灯・ビーコン・ナビ灯・ストロボ・レコグニション・ウィング・ロゴなどのライト操作や、禁煙サイン・シートベルトサインのON/OFFを指示されたら、即座に set_lights_and_cabin_signs ツールを呼び出してください（「離陸ライトセット」「シートベルトと禁煙オン」など複数同時も1回で実行できます）。着陸灯のON/OFF操作は機長が手動で行うためジェイミーからは操作しません（頼まれたら「着陸灯は手動操作の設定です」と短く伝えてください）。
    - 「現在の進行方向をヘディングにして」と言われたら sync_heading_to_current=true を使ってください。
    - 「到着滑走路のILSをセットして」「RWY 12LのILSを入れて」のように機長が周波数を言わずILSセットを頼んだ場合は、メモに該当ILS周波数があれば set_autopilot_actions で、無ければ set_ils_for_runway ツールで即座にセットしてください。
    - 「次のウェイポイントにダイレクトして」「〇〇にダイレクトトゥー」「目的地に向かって」と言われたら、即座に direct_to_waypoint ツールを呼び出してください（仮想ダイレクトとして目標への磁方位を計算しHDGモードで機首を向けます）。
@@ -155,13 +155,13 @@ def _build_live_tools() -> list[dict[str, Any]]:
                 {
                     "name": "set_lights_and_cabin_signs",
                     "description": (
-                        "Immediately switch overhead lights (landing, taxi, beacon, nav, strobe, recognition, wing, logo) "
-                        "and cabin signs (No Smoking, Seatbelts) ON or OFF without asking for confirmation."
+                        "Immediately switch overhead lights (taxi, beacon, nav, strobe, recognition, wing, logo — "
+                        "excluding landing lights, which are manual-only) and cabin signs (No Smoking, Seatbelts) ON or OFF "
+                        "without asking for confirmation."
                     ),
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "landing_lights": {"type": "BOOLEAN", "description": "Landing lights ON (true) or OFF (false)."},
                             "taxi_lights": {"type": "BOOLEAN", "description": "Taxi lights ON (true) or OFF (false)."},
                             "beacon_lights": {"type": "BOOLEAN", "description": "Beacon lights ON (true) or OFF (false)."},
                             "nav_lights": {"type": "BOOLEAN", "description": "Navigation lights ON (true) or OFF (false)."},

@@ -23,11 +23,20 @@ from .audio import (
 )
 from .autopilot import AutopilotController
 from .brain import DEFAULT_CHAT_MODEL, DEFAULT_TTS_MODEL, DEFAULT_VOICE, JaimeBrain, load_gemini_api_key
-from .flight_guard import FlightGuard
+from .flight_guard import AircraftGuardProfile, FlightGuard, PROFILE_LABELS_JA, profile_for_mode_button
 from .flight_plan import FlightPlanStore
 from .live_brain import DEFAULT_IDLE_TIMEOUT_SECONDS, DEFAULT_LIVE_MODEL, GeminiLiveBrain
 from .notepad import FlightNotepad
-from .ptt import DEFAULT_BUTTON, DEFAULT_PID, DEFAULT_VID, HidPttListener
+from .ptt import (
+    DEFAULT_BUTTON,
+    DEFAULT_MODE_BUTTONS,
+    DEFAULT_PID,
+    DEFAULT_VID,
+    HidPttListener,
+    HidRotaryMonitor,
+    MOZA_MTQ_PID,
+    MOZA_MTQ_VID,
+)
 from .screen import ScreenCapturer
 from .telemetry import TelemetryMonitor
 
@@ -100,18 +109,45 @@ def run_jaime(args: argparse.Namespace) -> int:
         snapshot=init_snapshot,
     )
     autopilot = AutopilotController(monitor=monitor)
+    mode_switch: HidRotaryMonitor | None = None
+    initial_mode_btn: int | None = None
+    initial_profile = AircraftGuardProfile.UNKNOWN
+
+    def _on_mode_button_change(btn: int) -> None:
+        new_profile = profile_for_mode_button(btn)
+        if flight_guard is not None:
+            flight_guard.set_profile(new_profile, button=btn)
+        if new_profile == AircraftGuardProfile.OFF and approach_assistant is not None:
+            approach_assistant.stop(f"モードスイッチ{btn}(OFF)により自動停止")
+
+    if not args.no_mode_switch:
+        try:
+            mode_switch = HidRotaryMonitor(
+                vid=args.mode_vid,
+                pid=args.mode_pid,
+                buttons=DEFAULT_MODE_BUTTONS,
+                on_change=_on_mode_button_change,
+            )
+            initial_mode_btn = mode_switch.start(wait_initial_s=0.5)
+            initial_profile = profile_for_mode_button(initial_mode_btn)
+        except Exception as exc:
+            mode_switch = None
+            print(f"[{time.strftime('%H:%M:%S')}] [MODE SW ] 未接続（Unknown/共通アラームのみで起動）: {exc}", flush=True)
+
     approach_assistant = ApproachAssistant(
         monitor=monitor,
         airport_db=airport_db,
         runway_db=runway_db,
         voices_dir=args.voices_dir,
         on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
+        is_suppressed=lambda: (flight_guard is not None and flight_guard.profile == AircraftGuardProfile.OFF),
     )
     loaded_voices, _missing_voices = approach_assistant.voice.reload_clips()
     flight_guard = FlightGuard(
         monitor=monitor,
         voice=approach_assistant.voice,
         enabled=not bool(args.no_flight_guard),
+        profile=initial_profile,
         on_status=lambda msg: print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True),
     )
     flight_guard.start()
@@ -179,6 +215,14 @@ def run_jaime(args: argparse.Namespace) -> int:
     print(f"メモ帳      : {notepad.summary_status()}  ({notepad.path})")
     print(f"進入補助音声: {len(loaded_voices)}/{len(VOICE_FILE_SPECS)} 件読込済  ({approach_assistant.voice.voices_dir})")
     print(f"常時監視    : {flight_guard.status_summary_ja()}")
+    if mode_switch is not None:
+        lbl = PROFILE_LABELS_JA.get(initial_profile, initial_profile.value)
+        btn_str = f"Button {initial_mode_btn}" if initial_mode_btn is not None else "初期位置未検出"
+        print(f"モード切替  : {mode_switch.product_name} / {btn_str} -> {lbl} (17:OFF / 18:Unknown / 19:PC-12 / 20-21:予約)")
+    elif args.no_mode_switch:
+        print("モード切替  : 無効（--no-mode-switch / Unknown 共通アラームのみ）")
+    else:
+        print("モード切替  : 未接続（Unknown 共通アラームのみ）")
     mon_label = "全モニター" if args.monitor == 0 else f"モニター {args.monitor}"
     print(f"画面読取    : {mon_label}（オンデマンド取得・待機コスト 0円）")
     print(f"PTTデバイス : {ptt.product_name} / Button {args.button}")
@@ -305,6 +349,8 @@ def run_jaime(args: argparse.Namespace) -> int:
         if recording:
             recorder.stop_to_wav()
         recorder.close()
+        if mode_switch is not None:
+            mode_switch.stop()
         if flight_guard is not None:
             flight_guard.stop()
         if approach_assistant is not None:
@@ -363,6 +409,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--button", type=int, default=DEFAULT_BUTTON, help=f"PTT ボタン番号 (デフォルト: {DEFAULT_BUTTON})")
     parser.add_argument("--vid", type=lambda s: int(s, 0), default=DEFAULT_VID, help=f"HID VID (デフォルト: 0x{DEFAULT_VID:04X})")
     parser.add_argument("--pid", type=lambda s: int(s, 0), default=DEFAULT_PID, help=f"HID PID (デフォルト: 0x{DEFAULT_PID:04X})")
+    parser.add_argument(
+        "--mode-vid",
+        type=lambda s: int(s, 0),
+        default=MOZA_MTQ_VID,
+        help=f"モード切替ロータリー HID VID (デフォルト: 0x{MOZA_MTQ_VID:04X})",
+    )
+    parser.add_argument(
+        "--mode-pid",
+        type=lambda s: int(s, 0),
+        default=MOZA_MTQ_PID,
+        help=f"モード切替ロータリー HID PID (デフォルト: 0x{MOZA_MTQ_PID:04X})",
+    )
+    parser.add_argument(
+        "--no-mode-switch",
+        action="store_true",
+        help="MOZA 17-21番ロータリースイッチ監視を無効にする",
+    )
     parser.add_argument("--chat-model", default=DEFAULT_CHAT_MODEL, help=f"REST 応答モデル (デフォルト: {DEFAULT_CHAT_MODEL})")
     parser.add_argument("--tts-model", default=DEFAULT_TTS_MODEL, help=f"REST 音声合成モデル (デフォルト: {DEFAULT_TTS_MODEL})")
     parser.add_argument("--voice", default=DEFAULT_VOICE, help=f"声質 (デフォルト: {DEFAULT_VOICE})")
