@@ -36,7 +36,6 @@ class AutopilotProposal:
     nav1_freq_mhz: float | None = None
     nav1_course_deg: int | None = None
     nav1_label: str = ""
-    readback_ja: str = ""
     created_at: float = field(default_factory=time.monotonic)
 
     def is_empty(self) -> bool:
@@ -179,7 +178,6 @@ def validate_proposal(
         nav1_freq_mhz=nav1_freq_mhz,
         nav1_course_deg=nav1_course_deg,
         nav1_label=str(raw_args.get("nav1_label") or "").strip(),
-        readback_ja=str(raw_args.get("readback_ja") or "").strip(),
     )
     if proposal.is_empty():
         return None, "実行する設定項目が指定されていません。"

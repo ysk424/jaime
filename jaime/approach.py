@@ -22,6 +22,8 @@ from .telemetry import TelemetryMonitor, TelemetrySnapshot
 
 # Pilatus PC-12 NGX measured static CG-to-wheel height (~5.46 ft in MSFS 2024)
 PC12_GEAR_HEIGHT_FT = 5.5
+# Cessna 172 Skyhawk G1000 estimated static CG-to-wheel height (fallback; alt_agl_minus_cg takes priority)
+C172_GEAR_HEIGHT_FT = 3.5
 
 # Fixed 3.0 deg PAPI glide path (standard 4-light PAPI angular bands around 3.0 deg)
 DEFAULT_GLIDE_PATH_DEG = 3.0
@@ -86,8 +88,13 @@ VOICE_FILE_SPECS: dict[str, tuple[str, str]] = {
     "warn_overspeed": ("warn_overspeed.wav", "速度超過です。減速してください"),
     "warn_flaps_speed": ("warn_flaps_speed.wav", "フラップ速度に注意してください"),
     "warn_bank": ("warn_bank.wav", "バンクが深すぎます"),
-    "warn_stall": ("warn_stall.wav", "ストール注意。速度が低すぎます"),
     "warn_landing_lights": ("warn_landing_lights.wav", "1万フィート通過。着陸灯がオフです"),
+    "warn_taxi_speed": ("warn_taxi_speed.wav", "タキシング速度に注意してください。30ノット制限です"),
+    "warn_taxi_landing_light": ("warn_taxi_landing_light.wav", "タキシング中です。着陸灯をオフにしてください"),
+    "warn_beacon_off": ("warn_beacon_off.wav", "ビーコン、またはストロボがオフです"),
+    "warn_g_force": ("warn_g_force.wav", "G荷重が高いです。操縦を穏やかにしてください"),
+    "warn_landing_lights_approach": ("warn_landing_lights_approach.wav", "着陸灯がオフです。確認してください"),
+    "warn_hard_landing": ("warn_hard_landing.wav", "ハードランディングです。着陸率に注意してください"),
 }
 
 
@@ -474,6 +481,7 @@ class ApproachAssistant:
         *,
         voices_dir: Path | None = None,
         gear_height_ft: float = PC12_GEAR_HEIGHT_FT,
+        has_retractable_gear: bool = True,
         on_status: Callable[[str], None] | None = None,
         audio_player: Callable[[np.ndarray, int], None] | None = None,
         is_suppressed: Callable[[], bool] | None = None,
@@ -482,6 +490,7 @@ class ApproachAssistant:
         self.airport_db = airport_db
         self.runway_db = runway_db
         self.gear_height_ft = gear_height_ft
+        self.has_retractable_gear = bool(has_retractable_gear)
         self._on_status = on_status
         self._is_suppressed = is_suppressed
         self.voice = ApproachVoicePlayer(
@@ -499,7 +508,6 @@ class ApproachAssistant:
         self._prev_callout_alt_ft: float | None = None
         self._touchdown_since: float | None = None
         self._started_in_air = False
-        self._last_emitted_events: list[str] = []
 
     def _emit_status(self, msg: str) -> None:
         if self._on_status is not None:
@@ -514,6 +522,16 @@ class ApproachAssistant:
     def target(self) -> RunwayTarget | None:
         with self._lock:
             return self._target
+
+    def set_gear_height_ft(self, gear_height_ft: float) -> None:
+        """Update fallback static CG-to-wheel height when switching aircraft profiles."""
+        with self._lock:
+            self.gear_height_ft = max(0.5, float(gear_height_ft))
+
+    def set_retractable_gear(self, has_retractable_gear: bool) -> None:
+        """Enable or disable the 500ft gear-down warning for fixed-gear aircraft (e.g. C172)."""
+        with self._lock:
+            self.has_retractable_gear = bool(has_retractable_gear)
 
     def status_summary_ja(self) -> str:
         with self._lock:
@@ -577,7 +595,6 @@ class ApproachAssistant:
             self._prev_callout_alt_ft = None
             self._touchdown_since = None
             self._started_in_air = bool(snap is not None and not snap.on_ground)
-            self._last_emitted_events.clear()
 
         self._emit_status(
             f"[APPROACH ON ] {target.summary_ja()} / 事前音声 {len(loaded)}/{len(VOICE_FILE_SPECS)}件読込済"
@@ -701,13 +718,21 @@ class ApproachAssistant:
                     for m in ALTITUDE_CALLOUTS_FT:
                         if callout_h_ft <= m:
                             self._called_alts.add(m)
-                    # If started already between 100ft and 500ft with gear up, warn immediately
-                    if 100.0 <= callout_h_ft <= GEAR_CHECK_ALT_FT and not snap.gear_down_and_locked:
+                    # If started already between 100ft and 500ft with gear up, warn immediately (retractable only)
+                    if (
+                        self.has_retractable_gear
+                        and 100.0 <= callout_h_ft <= GEAR_CHECK_ALT_FT
+                        and not snap.gear_down_and_locked
+                    ):
                         self._gear_warned = True
                         emitted.append("gear_warning")
                 else:
-                    # 2. 500ft landing gear check (when descending across 500ft)
-                    if not self._gear_warned and prev_alt > GEAR_CHECK_ALT_FT >= callout_h_ft:
+                    # 2. 500ft landing gear check (when descending across 500ft; retractable gear only)
+                    if (
+                        self.has_retractable_gear
+                        and not self._gear_warned
+                        and prev_alt > GEAR_CHECK_ALT_FT >= callout_h_ft
+                    ):
                         self._gear_warned = True
                         if not snap.gear_down_and_locked:
                             emitted.append("gear_warning")

@@ -80,7 +80,9 @@ GLASS_COCKPIT_SIMVARS: list[dict[str, str]] = [
     {"name": "GEAR HANDLE POSITION", "units": "bool"},
     {"name": "GEAR TOTAL PCT EXTENDED", "units": "percent"},
     {"name": "OVERSPEED WARNING", "units": "bool"},
-    {"name": "STALL WARNING", "units": "bool"},
+    {"name": "G FORCE", "units": "Gforce"},
+    {"name": "GENERAL ENG COMBUSTION:1", "units": "bool"},
+    {"name": "BRAKE PARKING POSITION", "units": "bool"},
     {"name": "LIGHT LANDING", "units": "bool"},
     {"name": "LIGHT TAXI", "units": "bool"},
     {"name": "LIGHT BEACON", "units": "bool"},
@@ -102,6 +104,7 @@ GLASS_COCKPIT_SIMVARS: list[dict[str, str]] = [
     {"name": "GPS WP BEARING", "units": "degrees"},
     {"name": "GPS WP DISTANCE", "units": "meters"},
     {"name": "GPS WP DESIRED TRACK", "units": "degrees"},
+    {"name": "GPS WP CROSS TRK", "units": "meters"},
     {"name": "GPS WP ETE", "units": "seconds"},
     {"name": "GPS ETE", "units": "seconds"},
     {"name": "GPS APPROACH AIRPORT ID"},
@@ -398,6 +401,7 @@ class TelemetrySnapshot:
     gps_wp_bearing_deg: float | None = None
     gps_wp_distance_nm: float = 0.0
     gps_desired_track_deg: float = 0.0
+    gps_cross_track_ft: float | None = None
     gps_wp_ete_s: float = 0.0
     gps_total_ete_s: float = 0.0
     gps_approach_airport_id: str = ""
@@ -411,7 +415,9 @@ class TelemetrySnapshot:
     gear_extended_pct: float | None = None
     barber_pole_kt: float | None = None
     overspeed_warning: bool = False
-    stall_warning: bool = False
+    g_force: float | None = None
+    eng_combustion_1: bool | None = None
+    parking_brake_on: bool | None = None
     landing_lights_on: bool | None = None
     taxi_lights_on: bool | None = None
     beacon_lights_on: bool | None = None
@@ -459,12 +465,16 @@ class TelemetrySnapshot:
     @classmethod
     def from_simdata(cls, data: dict[str, Any], ts: float | None = None) -> TelemetrySnapshot:
         dist_m = float(data.get("GPS WP DISTANCE") or 0.0)
+        raw_xtk_m = data.get("GPS WP CROSS TRK")
         raw_true_hdg = data.get("PLANE HEADING DEGREES TRUE")
         raw_wp_brg = data.get("GPS WP BEARING")
         raw_agl_cg = data.get("PLANE ALT ABOVE GROUND MINUS CG")
         raw_radio_h = data.get("RADIO HEIGHT")
         raw_gear_pct = data.get("GEAR TOTAL PCT EXTENDED")
         raw_barber = data.get("AIRSPEED BARBER POLE")
+        raw_g_force = data.get("G FORCE")
+        raw_eng_comb1 = data.get("GENERAL ENG COMBUSTION:1")
+        raw_park_brk = data.get("BRAKE PARKING POSITION")
         raw_ldg_light = data.get("LIGHT LANDING")
         raw_taxi_light = data.get("LIGHT TAXI")
         raw_bcn_light = data.get("LIGHT BEACON")
@@ -514,7 +524,9 @@ class TelemetrySnapshot:
             gear_down=bool(data.get("GEAR HANDLE POSITION")),
             gear_extended_pct=float(raw_gear_pct) if raw_gear_pct is not None else None,
             overspeed_warning=bool(data.get("OVERSPEED WARNING")),
-            stall_warning=bool(data.get("STALL WARNING")),
+            g_force=float(raw_g_force) if raw_g_force is not None else None,
+            eng_combustion_1=bool(raw_eng_comb1) if raw_eng_comb1 is not None else None,
+            parking_brake_on=bool(raw_park_brk) if raw_park_brk is not None else None,
             landing_lights_on=bool(raw_ldg_light) if raw_ldg_light is not None else None,
             taxi_lights_on=bool(raw_taxi_light) if raw_taxi_light is not None else None,
             beacon_lights_on=bool(raw_bcn_light) if raw_bcn_light is not None else None,
@@ -535,6 +547,7 @@ class TelemetrySnapshot:
             gps_wp_bearing_deg=(float(raw_wp_brg) % 360.0) if raw_wp_brg is not None else None,
             gps_wp_distance_nm=dist_m * NM_PER_METER,
             gps_desired_track_deg=float(data.get("GPS WP DESIRED TRACK") or 0.0) % 360.0,
+            gps_cross_track_ft=(float(raw_xtk_m) * 3.280839895) if raw_xtk_m is not None else None,
             gps_wp_ete_s=float(data.get("GPS WP ETE") or 0.0),
             gps_total_ete_s=float(data.get("GPS ETE") or 0.0),
             gps_approach_airport_id=str(data.get("GPS APPROACH AIRPORT ID") or "").strip(),
@@ -725,7 +738,6 @@ class TelemetryMonitor:
         self._ensure_connected()
         if self.connected:
             self.refresh_now()
-            self.query_active_flight_plan_path()
         self._thread = threading.Thread(target=self._loop, name="jaime-telemetry", daemon=True)
         self._thread.start()
 
@@ -899,6 +911,49 @@ class TelemetryMonitor:
                 self._active_pln_path = candidate if (candidate and candidate.is_file()) else None
         return self.get_active_flight_plan_path()
 
+    def _collect_facilities(
+        self,
+        sc: SimConnect,
+        list_type: int,
+        recv_cls: type,
+        on_chunk: Callable[[bytes, int], None],
+        timeout_s: float,
+    ) -> bool:
+        """Issue RequestFacilitiesList and feed raw payload chunks into on_chunk until complete or timed out."""
+        self._sys_state_req_id += 1
+        req_id = self._sys_state_req_id
+        done = False
+
+        def _on_list(recv: Any) -> bool:
+            nonlocal done
+            if getattr(recv, "dwRequestID", None) != req_id:
+                return False
+            header_sz = sizeof(RECV_FACILITIES_LIST)
+            total_sz = int(getattr(recv, "dwSize", 0))
+            arr_sz = int(getattr(recv, "dwArraySize", 0))
+            if total_sz > header_sz and arr_sz > 0:
+                buf = (c_char * total_sz).from_address(addressof(recv))
+                on_chunk(bytes(buf)[header_sz:], arr_sz)
+            entry_no = int(getattr(recv, "dwEntryNumber", 0))
+            out_of = int(getattr(recv, "dwOutOf", 1))
+            if out_of <= 0 or entry_no + 1 >= out_of:
+                done = True
+            return True
+
+        rx = sc.add_receiver(recv_cls, _on_list)
+        try:
+            sc.RequestFacilitiesList(list_type, req_id)
+            deadline = time.monotonic() + max(0.1, timeout_s)
+            while not done:
+                rem = deadline - time.monotonic()
+                if rem <= 0 or not sc.receive(rem):
+                    break
+            return True
+        except Exception:
+            return False
+        finally:
+            sc.remove_receiver(rx)
+
     def lookup_nearby_ils(
         self,
         airport_icao: str | None = None,
@@ -917,75 +972,27 @@ class TelemetryMonitor:
             # 1. If airport coordinates aren't provided, try resolving from nearby airport list
             if resolved_latlon is None and airport_icao:
                 icao_upper = airport_icao.strip().upper()
-                self._sys_state_req_id += 1
-                apt_req_id = self._sys_state_req_id
                 apt_coords: dict[str, tuple[float, float]] = {}
-                apt_done = False
-
-                def _on_airports(recv: Any) -> bool:
-                    nonlocal apt_done
-                    if getattr(recv, "dwRequestID", None) != apt_req_id:
-                        return False
-                    header_sz = sizeof(RECV_FACILITIES_LIST)
-                    total_sz = int(getattr(recv, "dwSize", 0))
-                    arr_sz = int(getattr(recv, "dwArraySize", 0))
-                    if total_sz > header_sz and arr_sz > 0:
-                        buf = (c_char * total_sz).from_address(addressof(recv))
-                        apt_coords.update(parse_airport_facility_entries(bytes(buf)[header_sz:], arr_sz))
-                    entry_no = int(getattr(recv, "dwEntryNumber", 0))
-                    out_of = int(getattr(recv, "dwOutOf", 1))
-                    if out_of <= 0 or entry_no + 1 >= out_of:
-                        apt_done = True
-                    return True
-
-                apt_rx = sc.add_receiver(RECV_AIRPORT_LIST, _on_airports)
-                try:
-                    sc.RequestFacilitiesList(FACILITY_LIST_TYPE_AIRPORT, apt_req_id)
-                    deadline = time.monotonic() + min(0.8, timeout_s)
-                    while not apt_done:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0 or not sc.receive(rem):
-                            break
-                except Exception:
-                    pass
-                finally:
-                    sc.remove_receiver(apt_rx)
+                self._collect_facilities(
+                    sc,
+                    FACILITY_LIST_TYPE_AIRPORT,
+                    RECV_AIRPORT_LIST,
+                    lambda payload, arr_sz: apt_coords.update(parse_airport_facility_entries(payload, arr_sz)),
+                    timeout_s=min(0.8, timeout_s),
+                )
                 resolved_latlon = apt_coords.get(icao_upper)
 
             # 2. Request nearby VOR/ILS facility list
-            self._sys_state_req_id += 1
-            vor_req_id = self._sys_state_req_id
             ils_candidates: list[IlsFacility] = []
-            vor_done = False
-
-            def _on_vors(recv: Any) -> bool:
-                nonlocal vor_done
-                if getattr(recv, "dwRequestID", None) != vor_req_id:
-                    return False
-                header_sz = sizeof(RECV_FACILITIES_LIST)
-                total_sz = int(getattr(recv, "dwSize", 0))
-                arr_sz = int(getattr(recv, "dwArraySize", 0))
-                if total_sz > header_sz and arr_sz > 0:
-                    buf = (c_char * total_sz).from_address(addressof(recv))
-                    ils_candidates.extend(parse_vor_facility_entries(bytes(buf)[header_sz:], arr_sz))
-                entry_no = int(getattr(recv, "dwEntryNumber", 0))
-                out_of = int(getattr(recv, "dwOutOf", 1))
-                if out_of <= 0 or entry_no + 1 >= out_of:
-                    vor_done = True
-                return True
-
-            vor_rx = sc.add_receiver(RECV_VOR_LIST, _on_vors)
-            try:
-                sc.RequestFacilitiesList(FACILITY_LIST_TYPE_VOR, vor_req_id)
-                deadline = time.monotonic() + max(0.3, timeout_s)
-                while not vor_done:
-                    rem = deadline - time.monotonic()
-                    if rem <= 0 or not sc.receive(rem):
-                        break
-            except Exception:
+            ok = self._collect_facilities(
+                sc,
+                FACILITY_LIST_TYPE_VOR,
+                RECV_VOR_LIST,
+                lambda payload, arr_sz: ils_candidates.extend(parse_vor_facility_entries(payload, arr_sz)),
+                timeout_s=max(0.3, timeout_s),
+            )
+            if not ok:
                 return None
-            finally:
-                sc.remove_receiver(vor_rx)
 
         # If target airport is specified but we couldn't locate it in the nearby bubble,
         # avoid accidentally matching a different nearby airport's runway.
@@ -1018,43 +1025,17 @@ class TelemetryMonitor:
             per_query_timeout = max(0.25, timeout_s / len(facility_queries))
 
             for list_type, recv_cls, min_sz in facility_queries:
-                self._sys_state_req_id += 1
-                req_id = self._sys_state_req_id
                 found_coords: dict[str, tuple[float, float]] = {}
-                done = False
-
-                def _on_list(recv: Any, _req_id: int = req_id, _min_sz: int = min_sz) -> bool:
-                    nonlocal done
-                    if getattr(recv, "dwRequestID", None) != _req_id:
-                        return False
-                    header_sz = sizeof(RECV_FACILITIES_LIST)
-                    total_sz = int(getattr(recv, "dwSize", 0))
-                    arr_sz = int(getattr(recv, "dwArraySize", 0))
-                    if total_sz > header_sz and arr_sz > 0:
-                        buf = (c_char * total_sz).from_address(addressof(recv))
-                        found_coords.update(
-                            parse_facility_coord_entries(bytes(buf)[header_sz:], arr_sz, min_entry_size=_min_sz)
-                        )
-                    entry_no = int(getattr(recv, "dwEntryNumber", 0))
-                    out_of = int(getattr(recv, "dwOutOf", 1))
-                    if out_of <= 0 or entry_no + 1 >= out_of:
-                        done = True
-                    return True
-
-                rx = sc.add_receiver(recv_cls, _on_list)
-                try:
-                    sc.RequestFacilitiesList(list_type, req_id)
-                    deadline = time.monotonic() + per_query_timeout
-                    while not done:
-                        rem = deadline - time.monotonic()
-                        if rem <= 0 or not sc.receive(rem):
-                            break
-                except Exception:
-                    continue
-                finally:
-                    sc.remove_receiver(rx)
-
-                if target in found_coords:
+                ok = self._collect_facilities(
+                    sc,
+                    list_type,
+                    recv_cls,
+                    lambda payload, arr_sz, _min_sz=min_sz, _out=found_coords: _out.update(
+                        parse_facility_coord_entries(payload, arr_sz, min_entry_size=_min_sz)
+                    ),
+                    timeout_s=per_query_timeout,
+                )
+                if ok and target in found_coords:
                     return found_coords[target]
         return None
 
@@ -1146,8 +1127,6 @@ class TelemetryMonitor:
                 with self._snapshot_lock:
                     interval = self._fast_poll_interval_s or self.poll_interval_s
                 self.refresh_now(timeout_s=min(1.0, max(0.3, interval * 3.0)))
-                if time.monotonic() - self._last_pln_query >= self.flight_plan_poll_interval_s:
-                    self.query_active_flight_plan_path(timeout_s=0.5)
                 self._wake_event.wait(interval)
             else:
                 self._wake_event.wait(3.0)

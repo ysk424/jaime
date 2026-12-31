@@ -19,7 +19,7 @@ import wave
 import numpy as np
 
 from jaime.approach import VOICE_FILE_SPECS, default_voices_dir
-from jaime.brain import DEFAULT_TTS_MODEL, DEFAULT_VOICE, load_gemini_api_key
+from jaime.gemini import DEFAULT_TTS_MODEL, DEFAULT_VOICE, load_gemini_api_key
 
 # Crisp spoken phrases for Japanese cockpit callouts (no "feet" per Captain preference)
 SPOKEN_PHRASES_JA: dict[str, str] = {
@@ -43,8 +43,13 @@ SPOKEN_PHRASES_JA: dict[str, str] = {
     "warn_overspeed": "速度超過です。減速してください。",
     "warn_flaps_speed": "フラップ速度に注意してください。",
     "warn_bank": "バンクが深すぎます。",
-    "warn_stall": "ストール注意。速度が低すぎます。",
     "warn_landing_lights": "一万フィート通過。着陸灯がオフです。",
+    "warn_taxi_speed": "タキシング速度に注意してください。30ノット制限です。",
+    "warn_taxi_landing_light": "タキシング中です。着陸灯をオフにしてください。",
+    "warn_beacon_off": "ビーコン、またはストロボがオフです。",
+    "warn_g_force": "ジー荷重が高いです。操縦を穏やかにしてください。",
+    "warn_landing_lights_approach": "着陸灯がオフです。確認してください。",
+    "warn_hard_landing": "ハードランディングです。着陸率に注意してください。",
 }
 
 # Optional GPWS-style English altitude numbers (katakana for crisp Japanese voice delivery)

@@ -3,7 +3,9 @@
     Launch Jaime Sommers MSFS 2024 Voice Co-Pilot.
 .EXAMPLE
     ./start.ps1
-    ./start.ps1 --mock
+    ./start.ps1 RJTT
+    ./start.ps1 RJTT 25R
+    ./start.ps1 RJTT 25R --mock
 #>
 [CmdletBinding()]
 param(

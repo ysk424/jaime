@@ -6,6 +6,7 @@ from collections.abc import Callable
 import ctypes
 from ctypes import wintypes
 import threading
+import time
 
 DEFAULT_VID = 0x231D  # VKB
 DEFAULT_PID = 0x0200  # VKBsim Gladiator EVO R
@@ -14,6 +15,9 @@ DEFAULT_BUTTON = 5
 MOZA_MTQ_VID = 0x346E  # MOZA MTQ Throttle Panel
 MOZA_MTQ_PID = 0x1101
 DEFAULT_MODE_BUTTONS: tuple[int, ...] = (17, 18, 19, 20, 21)
+AFK_ON_BUTTON = 27
+AFK_OFF_BUTTON = 28
+DEFAULT_AFK_BUTTONS: tuple[int, ...] = (AFK_ON_BUTTON, AFK_OFF_BUTTON)
 
 _DIGCF_PRESENT = 0x00000002
 _DIGCF_DEVICEINTERFACE = 0x00000010
@@ -268,6 +272,104 @@ def find_hid_device(vid: int = DEFAULT_VID, pid: int = DEFAULT_PID) -> tuple[str
     )
 
 
+def _stream_hid_buttons(
+    device_path: str,
+    on_report: Callable[[set[int]], None],
+    *,
+    stop_event: threading.Event | None = None,
+) -> None:
+    """Shared-mode overlapped HID button reader invoking on_report(pressed_set) per input report."""
+    _, hid, kernel32 = _load_win_apis()
+    handle = kernel32.CreateFileW(
+        device_path,
+        _GENERIC_READ,
+        _FILE_SHARE_READ | _FILE_SHARE_WRITE,
+        None,
+        _OPEN_EXISTING,
+        _FILE_FLAG_OVERLAPPED,
+        None,
+    )
+    if handle == _INVALID_HANDLE_VALUE:
+        raise OSError(f"CreateFileW failed (err={ctypes.get_last_error()}): {device_path}")
+
+    pp = ctypes.c_void_p()
+    event = kernel32.CreateEventW(None, True, False, None)
+    pending = False
+    ov = _OVERLAPPED()
+    ov.hEvent = event
+
+    try:
+        if not hid.HidD_GetPreparsedData(handle, ctypes.byref(pp)):
+            raise OSError("HidD_GetPreparsedData failed")
+        caps = _HIDP_CAPS()
+        hid.HidP_GetCaps(pp, ctypes.byref(caps))
+        report_len = caps.InputReportByteLength
+        max_usages = hid.HidP_MaxUsageListLength(_HIDP_INPUT, _USAGE_PAGE_BUTTON, pp)
+
+        report_buf = ctypes.create_string_buffer(report_len)
+        usage_buf = (wintypes.USHORT * max_usages)()
+        bytes_read = wintypes.DWORD(0)
+
+        while stop_event is None or not stop_event.is_set():
+            if not pending:
+                kernel32.ResetEvent(event)
+                ov.Offset = 0
+                ov.OffsetHigh = 0
+                ok = kernel32.ReadFile(
+                    handle, report_buf, report_len, ctypes.byref(bytes_read), ctypes.byref(ov)
+                )
+                if ok:
+                    got_report = True
+                else:
+                    err = ctypes.get_last_error()
+                    if err != _ERROR_IO_PENDING:
+                        raise OSError(f"ReadFile failed (err={err})")
+                    pending = True
+                    got_report = False
+            else:
+                got_report = False
+
+            if pending:
+                wait_rc = kernel32.WaitForSingleObject(event, 100)
+                if wait_rc == _WAIT_TIMEOUT:
+                    continue
+                if wait_rc != _WAIT_OBJECT_0:
+                    raise OSError(f"WaitForSingleObject failed (rc={wait_rc})")
+                if not kernel32.GetOverlappedResult(
+                    handle, ctypes.byref(ov), ctypes.byref(bytes_read), False
+                ):
+                    raise OSError(f"GetOverlappedResult failed (err={ctypes.get_last_error()})")
+                pending = False
+                got_report = True
+
+            if not got_report or bytes_read.value == 0:
+                continue
+
+            usage_len = wintypes.ULONG(max_usages)
+            status = hid.HidP_GetUsages(
+                _HIDP_INPUT,
+                _USAGE_PAGE_BUTTON,
+                0,
+                usage_buf,
+                ctypes.byref(usage_len),
+                pp,
+                report_buf,
+                bytes_read.value,
+            )
+            if (status & 0xFFFFFFFF) != _HIDP_STATUS_SUCCESS:
+                continue
+
+            on_report({int(usage_buf[i]) for i in range(usage_len.value)})
+    finally:
+        if pending:
+            kernel32.CancelIoEx(handle, ctypes.byref(ov))
+        if pp:
+            hid.HidD_FreePreparsedData(pp)
+        if event:
+            kernel32.CloseHandle(event)
+        kernel32.CloseHandle(handle)
+
+
 class HidPttListener:
     """Blocks in run() dispatching on_push / on_release callbacks for the configured HID button."""
 
@@ -277,112 +379,57 @@ class HidPttListener:
         self.button = button
         self.device_path, self.product_name = find_hid_device(vid, pid)
 
-    def run(self, on_push: Callable[[], None], on_release: Callable[[], None]) -> None:
-        _, hid, kernel32 = _load_win_apis()
-        handle = kernel32.CreateFileW(
-            self.device_path,
-            _GENERIC_READ,
-            _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-            None,
-            _OPEN_EXISTING,
-            _FILE_FLAG_OVERLAPPED,
-            None,
-        )
-        if handle == _INVALID_HANDLE_VALUE:
-            raise OSError(f"CreateFileW failed (err={ctypes.get_last_error()}): {self.device_path}")
+    def run(
+        self,
+        on_push: Callable[[], None],
+        on_release: Callable[[], None],
+        *,
+        on_status: Callable[[str], None] | None = None,
+        on_disconnect: Callable[[], None] | None = None,
+        stop_event: threading.Event | None = None,
+        retry_delay_s: float = 1.5,
+    ) -> None:
+        prev_pressed: set[int] = set()
+        initialized = False
 
-        pp = ctypes.c_void_p()
-        event = kernel32.CreateEventW(None, True, False, None)
-        pending = False
-        ov = _OVERLAPPED()
-        ov.hEvent = event
-
-        try:
-            if not hid.HidD_GetPreparsedData(handle, ctypes.byref(pp)):
-                raise OSError("HidD_GetPreparsedData failed")
-            caps = _HIDP_CAPS()
-            hid.HidP_GetCaps(pp, ctypes.byref(caps))
-            report_len = caps.InputReportByteLength
-            max_usages = hid.HidP_MaxUsageListLength(_HIDP_INPUT, _USAGE_PAGE_BUTTON, pp)
-
-            report_buf = ctypes.create_string_buffer(report_len)
-            usage_buf = (wintypes.USHORT * max_usages)()
-            bytes_read = wintypes.DWORD(0)
-
-            prev_pressed: set[int] = set()
-            initialized = False
-
-            while True:
-                if not pending:
-                    kernel32.ResetEvent(event)
-                    ov.Offset = 0
-                    ov.OffsetHigh = 0
-                    ok = kernel32.ReadFile(
-                        handle, report_buf, report_len, ctypes.byref(bytes_read), ctypes.byref(ov)
-                    )
-                    if ok:
-                        got_report = True
-                    else:
-                        err = ctypes.get_last_error()
-                        if err != _ERROR_IO_PENDING:
-                            raise OSError(f"ReadFile failed (err={err})")
-                        pending = True
-                        got_report = False
-                else:
-                    got_report = False
-
-                if pending:
-                    wait_rc = kernel32.WaitForSingleObject(event, 100)
-                    if wait_rc == _WAIT_TIMEOUT:
-                        continue
-                    if wait_rc != _WAIT_OBJECT_0:
-                        raise OSError(f"WaitForSingleObject failed (rc={wait_rc})")
-                    if not kernel32.GetOverlappedResult(
-                        handle, ctypes.byref(ov), ctypes.byref(bytes_read), False
-                    ):
-                        raise OSError(f"GetOverlappedResult failed (err={ctypes.get_last_error()})")
-                    pending = False
-                    got_report = True
-
-                if not got_report or bytes_read.value == 0:
-                    continue
-
-                usage_len = wintypes.ULONG(max_usages)
-                status = hid.HidP_GetUsages(
-                    _HIDP_INPUT,
-                    _USAGE_PAGE_BUTTON,
-                    0,
-                    usage_buf,
-                    ctypes.byref(usage_len),
-                    pp,
-                    report_buf,
-                    bytes_read.value,
-                )
-                if (status & 0xFFFFFFFF) != _HIDP_STATUS_SUCCESS:
-                    continue
-
-                current_pressed = {int(usage_buf[i]) for i in range(usage_len.value)}
-                if not initialized:
-                    prev_pressed = current_pressed
-                    initialized = True
-                    continue
-
-                pushed = self.button in (current_pressed - prev_pressed)
-                released = self.button in (prev_pressed - current_pressed)
+        def _handle_report(current_pressed: set[int]) -> None:
+            nonlocal prev_pressed, initialized
+            if not initialized:
                 prev_pressed = current_pressed
+                initialized = True
+                return
+            pushed = self.button in (current_pressed - prev_pressed)
+            released = self.button in (prev_pressed - current_pressed)
+            prev_pressed = current_pressed
+            if pushed:
+                on_push()
+            elif released:
+                on_release()
 
-                if pushed:
-                    on_push()
-                elif released:
-                    on_release()
-        finally:
-            if pending:
-                kernel32.CancelIoEx(handle, ctypes.byref(ov))
-            if pp:
-                hid.HidD_FreePreparsedData(pp)
-            if event:
-                kernel32.CloseHandle(event)
-            kernel32.CloseHandle(handle)
+        disconnected_once = False
+        while stop_event is None or not stop_event.is_set():
+            try:
+                if disconnected_once:
+                    self.device_path, self.product_name = find_hid_device(self.vid, self.pid)
+                    if on_status is not None:
+                        on_status(f"[PTT OK ] {self.product_name} に再接続しました")
+                    disconnected_once = False
+                    initialized = False
+                    prev_pressed = set()
+                _stream_hid_buttons(self.device_path, _handle_report, stop_event=stop_event)
+                if stop_event is not None and stop_event.is_set():
+                    return
+            except OSError as exc:
+                self._last_error = str(exc)
+                disconnected_once = True
+                if on_disconnect is not None:
+                    on_disconnect()
+                if on_status is not None:
+                    on_status(f"[PTT WARN] USB HID 切断 ({exc}) -> 再接続待機中...")
+            if stop_event is not None:
+                stop_event.wait(max(0.2, retry_delay_s))
+            else:
+                time.sleep(max(0.2, retry_delay_s))
 
 
 def select_rotary_button(active_buttons: set[int], target_buttons: tuple[int, ...]) -> int | None:
@@ -392,7 +439,7 @@ def select_rotary_button(active_buttons: set[int], target_buttons: tuple[int, ..
 
 
 class HidRotaryMonitor:
-    """Background shared-mode HID watcher for an exclusive rotary mode switch (e.g. MOZA MTQ Buttons 17-21)."""
+    """Background shared-mode HID watcher for exclusive switch groups (e.g. MOZA MTQ 17-21 and 27/28)."""
 
     def __init__(
         self,
@@ -400,23 +447,34 @@ class HidRotaryMonitor:
         pid: int = MOZA_MTQ_PID,
         buttons: tuple[int, ...] = DEFAULT_MODE_BUTTONS,
         on_change: Callable[[int], None] | None = None,
+        extra_groups: dict[str, tuple[tuple[int, ...], Callable[[int], None] | None]] | None = None,
     ):
         self.vid = vid
         self.pid = pid
         self.buttons = tuple(int(b) for b in buttons)
         self._on_change = on_change
+        self._groups: dict[str, tuple[tuple[int, ...], Callable[[int], None] | None]] = {
+            "primary": (self.buttons, on_change)
+        }
+        if extra_groups:
+            for gname, (gbtns, gcb) in extra_groups.items():
+                self._groups[gname] = (tuple(int(b) for b in gbtns), gcb)
         self.device_path, self.product_name = find_hid_device(vid, pid)
         self._stop_event = threading.Event()
         self._initial_ready = threading.Event()
         self._lock = threading.Lock()
-        self._current_button: int | None = None
+        self._group_buttons: dict[str, int | None] = {name: None for name in self._groups}
         self._thread: threading.Thread | None = None
         self._last_error: str | None = None
 
     @property
     def current_button(self) -> int | None:
         with self._lock:
-            return self._current_button
+            return self._group_buttons.get("primary")
+
+    def get_group_button(self, group_name: str) -> int | None:
+        with self._lock:
+            return self._group_buttons.get(group_name)
 
     @property
     def last_error(self) -> str | None:
@@ -439,114 +497,39 @@ class HidRotaryMonitor:
             self._thread = None
 
     def _run(self) -> None:
-        _, hid, kernel32 = _load_win_apis()
-        handle = _INVALID_HANDLE_VALUE
-        pp = ctypes.c_void_p()
-        event = None
-        pending = False
-        ov = _OVERLAPPED()
-        try:
-            handle = kernel32.CreateFileW(
-                self.device_path,
-                _GENERIC_READ,
-                _FILE_SHARE_READ | _FILE_SHARE_WRITE,
-                None,
-                _OPEN_EXISTING,
-                _FILE_FLAG_OVERLAPPED,
-                None,
-            )
-            if handle == _INVALID_HANDLE_VALUE:
-                raise OSError(f"CreateFileW failed (err={ctypes.get_last_error()}): {self.device_path}")
-            event = kernel32.CreateEventW(None, True, False, None)
-            ov.hEvent = event
-            if not hid.HidD_GetPreparsedData(handle, ctypes.byref(pp)):
-                raise OSError("HidD_GetPreparsedData failed")
-            caps = _HIDP_CAPS()
-            hid.HidP_GetCaps(pp, ctypes.byref(caps))
-            report_len = caps.InputReportByteLength
-            max_usages = hid.HidP_MaxUsageListLength(_HIDP_INPUT, _USAGE_PAGE_BUTTON, pp)
-
-            report_buf = ctypes.create_string_buffer(report_len)
-            usage_buf = (wintypes.USHORT * max_usages)()
-            bytes_read = wintypes.DWORD(0)
-
-            while not self._stop_event.is_set():
-                if not pending:
-                    kernel32.ResetEvent(event)
-                    ov.Offset = 0
-                    ov.OffsetHigh = 0
-                    ok = kernel32.ReadFile(
-                        handle, report_buf, report_len, ctypes.byref(bytes_read), ctypes.byref(ov)
-                    )
-                    if ok:
-                        got_report = True
-                    else:
-                        err = ctypes.get_last_error()
-                        if err != _ERROR_IO_PENDING:
-                            raise OSError(f"ReadFile failed (err={err})")
-                        pending = True
-                        got_report = False
-                else:
-                    got_report = False
-
-                if pending:
-                    wait_rc = kernel32.WaitForSingleObject(event, 100)
-                    if wait_rc == _WAIT_TIMEOUT:
+        def _handle_report(pressed: set[int]) -> None:
+            is_initial = not self._initial_ready.is_set()
+            callbacks_to_fire: list[tuple[Callable[[int], None], int]] = []
+            with self._lock:
+                for gname, (gbtns, gcb) in self._groups.items():
+                    selected = select_rotary_button(pressed, gbtns)
+                    if selected is None:
                         continue
-                    if wait_rc != _WAIT_OBJECT_0:
-                        raise OSError(f"WaitForSingleObject failed (rc={wait_rc})")
-                    if not kernel32.GetOverlappedResult(
-                        handle, ctypes.byref(ov), ctypes.byref(bytes_read), False
-                    ):
-                        raise OSError(f"GetOverlappedResult failed (err={ctypes.get_last_error()})")
-                    pending = False
-                    got_report = True
+                    prev = self._group_buttons.get(gname)
+                    if prev != selected:
+                        self._group_buttons[gname] = selected
+                        if not is_initial and gcb is not None:
+                            callbacks_to_fire.append((gcb, selected))
+            if is_initial:
+                self._initial_ready.set()
+            for cb, btn in callbacks_to_fire:
+                try:
+                    cb(btn)
+                except Exception:
+                    pass
 
-                if not got_report or bytes_read.value == 0:
-                    continue
-
-                usage_len = wintypes.ULONG(max_usages)
-                status = hid.HidP_GetUsages(
-                    _HIDP_INPUT,
-                    _USAGE_PAGE_BUTTON,
-                    0,
-                    usage_buf,
-                    ctypes.byref(usage_len),
-                    pp,
-                    report_buf,
-                    bytes_read.value,
-                )
-                if (status & 0xFFFFFFFF) != _HIDP_STATUS_SUCCESS:
-                    continue
-
-                pressed = {int(usage_buf[i]) for i in range(usage_len.value)}
-                selected = select_rotary_button(pressed, self.buttons)
-                if selected is None:
-                    if not self._initial_ready.is_set():
-                        self._initial_ready.set()
-                    continue
-
-                changed = False
-                with self._lock:
-                    if self._current_button != selected:
-                        self._current_button = selected
-                        changed = True
-                if not self._initial_ready.is_set():
-                    self._initial_ready.set()
-                elif changed and self._on_change is not None:
-                    try:
-                        self._on_change(selected)
-                    except Exception:
-                        pass
-        except Exception as exc:
-            self._last_error = str(exc)
-            self._initial_ready.set()
-        finally:
-            if pending and handle != _INVALID_HANDLE_VALUE:
-                kernel32.CancelIoEx(handle, ctypes.byref(ov))
-            if pp:
-                hid.HidD_FreePreparsedData(pp)
-            if event:
-                kernel32.CloseHandle(event)
-            if handle != _INVALID_HANDLE_VALUE:
-                kernel32.CloseHandle(handle)
+        disconnected_once = False
+        while not self._stop_event.is_set():
+            try:
+                if disconnected_once:
+                    self.device_path, self.product_name = find_hid_device(self.vid, self.pid)
+                    disconnected_once = False
+                _stream_hid_buttons(self.device_path, _handle_report, stop_event=self._stop_event)
+                if self._stop_event.is_set():
+                    break
+            except Exception as exc:
+                self._last_error = str(exc)
+                disconnected_once = True
+                self._initial_ready.set()
+            self._stop_event.wait(1.5)
+        self._initial_ready.set()

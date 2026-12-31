@@ -10,6 +10,7 @@ import re
 from typing import TYPE_CHECKING
 import xml.etree.ElementTree as ET
 
+from .airports import normalize_runway_ident
 from .telemetry import haversine_nm
 
 if TYPE_CHECKING:
@@ -20,6 +21,35 @@ _DMS_PART_RE = re.compile(
     re.IGNORECASE,
 )
 _SYNTHETIC_GPS_PREFIXES = ("TIME", "USR", "USER", "MANSEQ", "VEC", "RW", "CLB", "DSC")
+_ICAO_CODE_RE = re.compile(r"^[A-Z0-9]{4}$")
+
+
+def parse_destination_args(
+    destination: str | None,
+    runway: str | None = None,
+) -> tuple[str | None, str | None]:
+    """Validate and normalize optional CLI destination airport (4-char code) and runway (e.g. 25R)."""
+    dest_raw = (destination or "").strip()
+    rwy_raw = (runway or "").strip()
+
+    if not dest_raw:
+        if rwy_raw:
+            raise ValueError(
+                "滑走路番号だけを指定することはできません。先に空港の4桁コードを指定してください（例: ./start.ps1 RJTT 25R）。"
+            )
+        return None, None
+
+    dest_icao = dest_raw.upper()
+    if not _ICAO_CODE_RE.fullmatch(dest_icao):
+        raise ValueError(f"空港コードは4桁で指定してください: {destination!r}（例: RJTT, KLAX, OMAL）")
+
+    if not rwy_raw:
+        return dest_icao, None
+
+    rwy_norm = normalize_runway_ident(rwy_raw)
+    if rwy_norm is None:
+        raise ValueError(f"滑走路番号の形式が正しくありません: {runway!r}（例: 25R, 34L, 16）")
+    return dest_icao, rwy_norm
 
 
 def parse_msfs_lla(raw: str) -> tuple[float, float] | None:
@@ -104,7 +134,19 @@ class FlightPlan:
     def effective_arrival_runway(self) -> str | None:
         return self.approach_runway or self.arrival_runway
 
+    @property
+    def is_destination_only(self) -> bool:
+        return self.fp_type == "DESTINATION"
+
     def to_prompt_text(self) -> str:
+        if self.is_destination_only:
+            dst_label = f"{self.destination_id} ({self.destination_name})" if self.destination_name else (self.destination_id or "不明")
+            lines = [f"空港: {dst_label}"]
+            rwy = self.effective_arrival_runway()
+            if rwy:
+                lines.append(f"滑走路: RWY {rwy}")
+            return "\n".join(lines)
+
         dep_label = f"{self.departure_id} ({self.departure_name})" if self.departure_name else (self.departure_id or "不明")
         dst_label = f"{self.destination_id} ({self.destination_name})" if self.destination_name else (self.destination_id or "不明")
         lines = [
@@ -364,22 +406,16 @@ def is_plan_consistent_with_telemetry(
     return True, None
 
 
-def find_msfs2024_customflight_pln(search_paths: list[Path] | None = None) -> Path | None:
-    """Find MSFS 2024's internal CUSTOMFLIGHT.PLN (Steam / MS Store) if present."""
-    if search_paths is not None:
-        candidates = [p for p in search_paths if p.is_file()]
-    else:
-        rel = Path("MISSIONS") / "Custom" / "CustomFlight" / "CUSTOMFLIGHT.PLN"
-        possible: list[Path] = []
-        appdata = os.environ.get("APPDATA")
-        if appdata:
-            possible.append(Path(appdata) / "Microsoft Flight Simulator 2024" / rel)
-        localappdata = os.environ.get("LOCALAPPDATA")
-        if localappdata:
-            possible.append(
-                Path(localappdata) / "Packages" / "Microsoft.Limitless_8wekyb3d8bbwe" / "LocalState" / rel
-            )
-        candidates = [p for p in possible if p.is_file()]
+def find_desktop_flight_pln(search_dirs: list[Path] | None = None) -> Path | None:
+    """Find the fixed `flight.pln` file on Desktop (case-insensitive, checking OneDrive too)."""
+    dirs = search_dirs or [Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"]
+    candidates: list[Path] = []
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for item in d.iterdir():
+            if item.is_file() and item.name.lower() == "flight.pln":
+                candidates.append(item)
     if not candidates:
         return None
     candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
@@ -407,47 +443,72 @@ def enrich_plan_with_airports(
     return replace(plan, departure_latlon=dep_ll, destination_latlon=dst_ll)
 
 
-def find_latest_desktop_pln(search_dirs: list[Path] | None = None) -> Path | None:
-    """Find the most recently modified *.pln file on the user's Desktop (case-insensitive)."""
-    dirs = search_dirs or [Path.home() / "Desktop", Path.home() / "OneDrive" / "Desktop"]
-    candidates: list[Path] = []
-    for d in dirs:
-        if not d.is_dir():
-            continue
-        for item in d.iterdir():
-            if item.is_file() and item.suffix.lower() == ".pln":
-                candidates.append(item)
-    if not candidates:
-        return None
-    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return candidates[0]
+def build_destination_plan(
+    airport_icao: str,
+    runway: str | None = None,
+    *,
+    airport_name: str = "",
+    airport_latlon: tuple[float, float] | None = None,
+) -> FlightPlan:
+    """Create a lightweight destination-only FlightPlan from CLI startup arguments."""
+    icao = airport_icao.strip().upper()
+    rwy = normalize_runway_ident(runway) if runway else None
+    title = f"{icao} RWY {rwy}" if rwy else icao
+    return FlightPlan(
+        source_path=Path("<cli>"),
+        title=title,
+        description="",
+        departure_id="",
+        destination_id=icao,
+        fp_type="DESTINATION",
+        cruising_alt_ft=None,
+        destination_name=airport_name,
+        arrival_runway=rwy,
+        destination_latlon=airport_latlon,
+    )
 
 
 class FlightPlanStore:
-    """Loads and hot-reloads the active .PLN flight plan while preventing stale-mission leakage.
+    """Provides the active destination (CLI startup args) or legacy .PLN flight plan.
 
     Priority:
-      1. Explicit --pln path (if provided)
-      2. Active flight plan path reported live by MSFS 2024 SimConnect RequestSystemState("FlightPlan")
-      3. MSFS 2024 default internal CUSTOMFLIGHT.PLN (validated against live telemetry)
-      4. Optional latest *.pln on Desktop (only when auto_desktop=True; disabled by default)
+      1. CLI-specified destination airport & optional runway (`destination_icao` / `destination_runway`)
+      2. Explicit --pln path (if provided and `enable_pln=True`)
+      3. Fixed Desktop/flight.pln (if `enable_pln=True`)
     """
 
     def __init__(
         self,
         pln_path: Path | None = None,
-        auto_desktop: bool = False,
-        allow_msfs_default_pln: bool = False,
         airport_latlon_lookup: Callable[[str], tuple[float, float] | None] | None = None,
+        desktop_dirs: list[Path] | None = None,
+        *,
+        destination_icao: str | None = None,
+        destination_runway: str | None = None,
+        destination_name: str = "",
+        destination_latlon: tuple[float, float] | None = None,
+        enable_pln: bool = True,
     ):
         self._explicit_path = pln_path
-        self._auto_desktop = auto_desktop
-        self._allow_msfs_default_pln = allow_msfs_default_pln
         self._airport_latlon_lookup = airport_latlon_lookup
+        self._desktop_dirs = desktop_dirs
+        self._enable_pln = bool(enable_pln)
+        self._destination_icao = (destination_icao or "").strip().upper() or None
+        self._destination_runway = normalize_runway_ident(destination_runway) if destination_runway else None
+        self._destination_plan: FlightPlan | None = (
+            build_destination_plan(
+                self._destination_icao,
+                self._destination_runway,
+                airport_name=destination_name,
+                airport_latlon=destination_latlon,
+            )
+            if self._destination_icao
+            else None
+        )
         self._cached_path: Path | None = None
         self._cached_mtime: float = -1.0
         self._plan: FlightPlan | None = None
-        self._source_kind: str = "none"
+        self._source_kind: str = "cli" if self._destination_plan is not None else "none"
         self._last_rejection_reason: str | None = None
         self._last_candidate_path: Path | None = None
 
@@ -464,38 +525,38 @@ class FlightPlanStore:
         return self._last_candidate_path
 
     def clear(self) -> None:
-        """Forget any cached flight plan (called on mission / flight transitions)."""
+        """Forget any cached .PLN flight plan (CLI-specified destination is preserved across mission changes)."""
         self._cached_path = None
         self._cached_mtime = -1.0
         self._plan = None
-        self._source_kind = "none"
+        self._source_kind = "cli" if self._destination_plan is not None else "none"
         self._last_rejection_reason = None
         self._last_candidate_path = None
 
     def get_plan(
         self,
-        simconnect_pln_path: Path | None = None,
         snapshot: TelemetrySnapshot | None = None,
         *,
         force_bypass_stale: bool = False,
-        allow_default_fallback: bool | None = None,
     ) -> FlightPlan | None:
+        if self._destination_plan is not None:
+            self._source_kind = "cli"
+            self._last_rejection_reason = None
+            return self._destination_plan
+
+        if not self._enable_pln:
+            self._source_kind = "none"
+            self._last_rejection_reason = None
+            return None
+
         target: Path | None = None
         kind = "none"
-        use_default = self._allow_msfs_default_pln if allow_default_fallback is None else allow_default_fallback
 
         if self._explicit_path is not None:
             target = self._explicit_path
             kind = "explicit"
-        elif simconnect_pln_path is not None and simconnect_pln_path.is_file():
-            target = simconnect_pln_path
-            kind = "simconnect"
-        elif use_default:
-            target = find_msfs2024_customflight_pln()
-            if target is not None:
-                kind = "msfs_default"
-        if target is None and self._auto_desktop:
-            target = find_latest_desktop_pln()
+        else:
+            target = find_desktop_flight_pln(self._desktop_dirs)
             if target is not None:
                 kind = "desktop"
 
@@ -532,16 +593,10 @@ class FlightPlanStore:
 
     def reload_now(
         self,
-        simconnect_pln_path: Path | None = None,
         snapshot: TelemetrySnapshot | None = None,
         *,
         force: bool = False,
     ) -> FlightPlan | None:
-        """Clear cache and immediately reload from SimConnect or MSFS 2024 default CUSTOMFLIGHT.PLN."""
+        """Clear cache and immediately reload Desktop/flight.pln (or explicit --pln)."""
         self.clear()
-        return self.get_plan(
-            simconnect_pln_path=simconnect_pln_path,
-            snapshot=snapshot,
-            force_bypass_stale=force,
-            allow_default_fallback=True,
-        )
+        return self.get_plan(snapshot=snapshot, force_bypass_stale=force)

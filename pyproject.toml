@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "jaime"
-version = "0.1.0"
-description = "Jaime (ジェミー) v0.1 — MSFS 2024 Voice Co-pilot (PM) for Python 3.13"
+version = "0.2.0"
+description = "Jaime (ジェミー) v0.2 — MSFS 2024 Voice Co-pilot (PM) for Python 3.13"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

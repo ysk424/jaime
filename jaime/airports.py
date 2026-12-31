@@ -237,40 +237,40 @@ def parse_ourairports_csv(csv_text: str) -> tuple[dict[str, AirportRecord], dict
     return by_ident, by_icao
 
 
-class AirportDatabase:
-    """Thread-safe lazy loader and local disk cache for OurAirports ICAO coordinate lookup."""
+class _CachedCsvDatabase:
+    """Thread-safe lazy loader, downloader, and TTL disk cache for OurAirports CSV datasets."""
+
+    _thread_name = "jaime-csv-db"
+    _download_timeout_s = 20
 
     def __init__(
         self,
-        cache_path: Path | None = None,
-        csv_url: str = OURAIRPORTS_CSV_URL,
+        cache_path: Path,
+        csv_url: str,
         cache_ttl_s: float = DEFAULT_CACHE_TTL_SECONDS,
         allow_network: bool = True,
     ):
-        self.cache_path = cache_path or default_airports_cache_path()
+        self.cache_path = cache_path
         self.csv_url = csv_url
         self.cache_ttl_s = max(60.0, cache_ttl_s)
         self.allow_network = allow_network
-
         self._lock = threading.Lock()
-        self._by_ident: dict[str, AirportRecord] | None = None
-        self._by_icao: dict[str, AirportRecord] | None = None
+        self._loaded = False
         self._last_error: str | None = None
 
     @property
     def is_loaded(self) -> bool:
-        return self._by_ident is not None
+        return self._loaded
 
     @property
     def last_error(self) -> str | None:
         return self._last_error
 
     def prewarm_async(self) -> None:
-        """Warm the local airport index in a background daemon thread without blocking startup."""
-        if self.is_loaded:
+        """Warm the local index in a background daemon thread without blocking startup."""
+        if self._loaded:
             return
-        t = threading.Thread(target=self._prewarm_worker, name="jaime-airports", daemon=True)
-        t.start()
+        threading.Thread(target=self._prewarm_worker, name=self._thread_name, daemon=True).start()
 
     def _prewarm_worker(self) -> None:
         try:
@@ -278,12 +278,15 @@ class AirportDatabase:
         except Exception:
             pass
 
+    def _parse_and_store(self, csv_text: str) -> None:
+        raise NotImplementedError
+
     def _download_csv(self) -> str:
         req = urllib.request.Request(
             self.csv_url,
             headers={"User-Agent": "JaimeCoPilot/0.2 (+https://ourairports.com/data/)"},
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        with urllib.request.urlopen(req, timeout=self._download_timeout_s) as resp:
             raw = resp.read()
         text = raw.decode("utf-8", errors="replace")
         try:
@@ -296,11 +299,11 @@ class AirportDatabase:
         return text
 
     def ensure_loaded(self) -> bool:
-        """Load OurAirports index from local cache or download on first use."""
-        if self._by_ident is not None:
+        """Load dataset from local cache or download on first use."""
+        if self._loaded:
             return True
         with self._lock:
-            if self._by_ident is not None:
+            if self._loaded:
                 return True
 
             csv_text: str | None = None
@@ -308,8 +311,7 @@ class AirportDatabase:
             cache_fresh = False
             if cache_exists:
                 try:
-                    age_s = time.time() - self.cache_path.stat().st_mtime
-                    cache_fresh = age_s <= self.cache_ttl_s
+                    cache_fresh = (time.time() - self.cache_path.stat().st_mtime) <= self.cache_ttl_s
                 except OSError:
                     cache_fresh = False
 
@@ -335,15 +337,40 @@ class AirportDatabase:
                 return False
 
             try:
-                by_ident, by_icao = parse_ourairports_csv(csv_text)
+                self._parse_and_store(csv_text)
             except Exception as exc:
                 self._last_error = str(exc)
                 return False
 
-            self._by_ident = by_ident
-            self._by_icao = by_icao
+            self._loaded = True
             self._last_error = None
             return True
+
+
+class AirportDatabase(_CachedCsvDatabase):
+    """Thread-safe lazy loader and local disk cache for OurAirports ICAO coordinate lookup."""
+
+    _thread_name = "jaime-airports"
+    _download_timeout_s = 20
+
+    def __init__(
+        self,
+        cache_path: Path | None = None,
+        csv_url: str = OURAIRPORTS_CSV_URL,
+        cache_ttl_s: float = DEFAULT_CACHE_TTL_SECONDS,
+        allow_network: bool = True,
+    ):
+        super().__init__(
+            cache_path=cache_path or default_airports_cache_path(),
+            csv_url=csv_url,
+            cache_ttl_s=cache_ttl_s,
+            allow_network=allow_network,
+        )
+        self._by_ident: dict[str, AirportRecord] | None = None
+        self._by_icao: dict[str, AirportRecord] | None = None
+
+    def _parse_and_store(self, csv_text: str) -> None:
+        self._by_ident, self._by_icao = parse_ourairports_csv(csv_text)
 
     def lookup(self, code: str | None) -> AirportRecord | None:
         """Look up an airport by 4-letter ICAO or OurAirports ident (case-insensitive)."""
@@ -377,12 +404,18 @@ class AirportDatabase:
             return []
         assert self._by_ident is not None
         q_low = q.casefold()
+        short_word_re = re.compile(rf"\b{re.escape(q_low)}\b") if len(q_low) <= 3 else None
         scored: list[tuple[int, AirportRecord]] = []
         for rec in self._by_ident.values():
             name_low = rec.name.casefold()
             muni_low = rec.municipality.casefold()
             if q_low == name_low or q_low == muni_low:
                 scored.append((0, rec))
+            elif short_word_re is not None:
+                if short_word_re.search(name_low):
+                    scored.append((1, rec))
+                elif muni_low and short_word_re.search(muni_low):
+                    scored.append((2, rec))
             elif q_low in name_low:
                 scored.append((1, rec))
             elif muni_low and q_low in muni_low:
@@ -434,8 +467,11 @@ class AirportDatabase:
         return (best_rec, best_nm)
 
 
-class RunwayDatabase:
+class RunwayDatabase(_CachedCsvDatabase):
     """Thread-safe lazy loader and local disk cache for OurAirports runways.csv."""
+
+    _thread_name = "jaime-runways"
+    _download_timeout_s = 25
 
     def __init__(
         self,
@@ -444,99 +480,16 @@ class RunwayDatabase:
         cache_ttl_s: float = DEFAULT_CACHE_TTL_SECONDS,
         allow_network: bool = True,
     ):
-        self.cache_path = cache_path or default_runways_cache_path()
-        self.csv_url = csv_url
-        self.cache_ttl_s = max(60.0, cache_ttl_s)
-        self.allow_network = allow_network
-
-        self._lock = threading.Lock()
-        self._by_airport: dict[str, list[RunwayEndRecord]] | None = None
-        self._last_error: str | None = None
-
-    @property
-    def is_loaded(self) -> bool:
-        return self._by_airport is not None
-
-    @property
-    def last_error(self) -> str | None:
-        return self._last_error
-
-    def prewarm_async(self) -> None:
-        """Warm the local runway index in a background daemon thread without blocking startup."""
-        if self.is_loaded:
-            return
-        t = threading.Thread(target=self._prewarm_worker, name="jaime-runways", daemon=True)
-        t.start()
-
-    def _prewarm_worker(self) -> None:
-        try:
-            self.ensure_loaded()
-        except Exception:
-            pass
-
-    def _download_csv(self) -> str:
-        req = urllib.request.Request(
-            self.csv_url,
-            headers={"User-Agent": "JaimeCoPilot/0.2 (+https://ourairports.com/data/)"},
+        super().__init__(
+            cache_path=cache_path or default_runways_cache_path(),
+            csv_url=csv_url,
+            cache_ttl_s=cache_ttl_s,
+            allow_network=allow_network,
         )
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw = resp.read()
-        text = raw.decode("utf-8", errors="replace")
-        try:
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp_path = self.cache_path.with_suffix(".csv.tmp")
-            tmp_path.write_text(text, encoding="utf-8")
-            tmp_path.replace(self.cache_path)
-        except OSError:
-            pass
-        return text
+        self._by_airport: dict[str, list[RunwayEndRecord]] | None = None
 
-    def ensure_loaded(self) -> bool:
-        if self._by_airport is not None:
-            return True
-        with self._lock:
-            if self._by_airport is not None:
-                return True
-
-            csv_text: str | None = None
-            cache_exists = self.cache_path.is_file()
-            cache_fresh = False
-            if cache_exists:
-                try:
-                    age_s = time.time() - self.cache_path.stat().st_mtime
-                    cache_fresh = age_s <= self.cache_ttl_s
-                except OSError:
-                    cache_fresh = False
-
-            if cache_exists and (cache_fresh or not self.allow_network):
-                try:
-                    csv_text = self.cache_path.read_text(encoding="utf-8")
-                except OSError as exc:
-                    self._last_error = str(exc)
-
-            if csv_text is None and self.allow_network:
-                try:
-                    csv_text = self._download_csv()
-                except Exception as exc:
-                    self._last_error = str(exc)
-                    if cache_exists:
-                        try:
-                            csv_text = self.cache_path.read_text(encoding="utf-8")
-                        except OSError:
-                            csv_text = None
-
-            if not csv_text:
-                return False
-
-            try:
-                by_airport = parse_ourairports_runways_csv(csv_text)
-            except Exception as exc:
-                self._last_error = str(exc)
-                return False
-
-            self._by_airport = by_airport
-            self._last_error = None
-            return True
+    def _parse_and_store(self, csv_text: str) -> None:
+        self._by_airport = parse_ourairports_runways_csv(csv_text)
 
     def lookup_runways(self, airport_ident: str | None) -> list[RunwayEndRecord]:
         if not airport_ident:

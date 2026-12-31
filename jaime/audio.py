@@ -163,10 +163,12 @@ class MicRecorder:
         self._stream: sd.RawInputStream | None = None
         self._active_sr = TARGET_RECORD_SR
         self._active_channels = 1
+        self._last_callback_at = 0.0
 
     def _callback(self, indata, frames: int, time_info, status) -> None:
         raw = bytes(indata)
         with self._lock:
+            self._last_callback_at = time.monotonic()
             if self._recording:
                 self._chunks.append(raw)
             elif self._max_pre_roll_bytes > 0:
@@ -224,9 +226,23 @@ class MicRecorder:
             finally:
                 stream.close()
 
+    def _is_stream_healthy(self) -> bool:
+        stream = self._stream
+        if stream is None:
+            return False
+        try:
+            return bool(stream.active)
+        except Exception:
+            return False
+
+    def reopen_stream(self) -> None:
+        """Close and reopen the microphone input stream after a device glitch."""
+        self.close()
+        self.open_stream()
+
     def start(self) -> None:
-        if self._stream is None:
-            self.open_stream()
+        if not self._is_stream_healthy():
+            self.reopen_stream()
         with self._lock:
             # Seed recording with pre-roll buffer so opening syllables ("チェッ...") are never clipped
             self._chunks = list(self._pre_roll)

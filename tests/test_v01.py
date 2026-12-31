@@ -7,9 +7,11 @@ from pathlib import Path
 import struct
 import time
 
+import pytest
 from simconnect import RECV_ID_VOR_LIST_HAS_GLIDE_SLOPE, RECV_ID_VOR_LIST_HAS_LOCALIZER
 
 from jaime.airports import AirportDatabase, parse_ourairports_csv
+from jaime.app import build_parser
 from jaime.autopilot import (
     AutopilotController,
     normalize_runway_code,
@@ -19,9 +21,14 @@ from jaime.autopilot import (
     validate_overhead_switches,
     validate_proposal,
 )
-from jaime.brain import JaimeBrain
-from jaime.flight_plan import FlightPlanStore, parse_msfs_lla, parse_pln_file
-from jaime.live_brain import GeminiLiveBrain
+from jaime.flight_plan import (
+    FlightPlanStore,
+    build_destination_plan,
+    parse_destination_args,
+    parse_msfs_lla,
+    parse_pln_file,
+)
+from jaime.live_brain import GeminiLiveBrain, _build_live_tools
 from jaime.notepad import FlightNotepad
 from jaime.screen import CapturedScreen, ScreenCapturer, parse_screen_inspection_result
 from jaime.telemetry import (
@@ -141,38 +148,39 @@ def test_parse_msfs2024_pln_and_lla(tmp_path: Path) -> None:
     prompt_txt = plan.to_prompt_text()
     assert "OMAK" in prompt_txt and "OMAL" in prompt_txt and "RWY 33" in prompt_txt
 
-    store = FlightPlanStore(pln_path=pln_file, auto_desktop=False)
+    store = FlightPlanStore(pln_path=pln_file)
     assert store.get_plan() == plan
 
 
 def test_stale_flight_plan_rejected_and_cleared_between_missions(tmp_path: Path) -> None:
-    pln_file = tmp_path / "CUSTOMFLIGHT.PLN"
+    pln_file = tmp_path / "flight.PLN"
     pln_file.write_text(SAMPLE_MSFS2024_PLN, encoding="utf-8")
 
-    store = FlightPlanStore(pln_path=None, auto_desktop=False)
+    store = FlightPlanStore(desktop_dirs=[tmp_path])
 
-    # 1. Matching aircraft location at OMAK -> accepted
+    # 1. Matching aircraft location at OMAK -> accepted from fixed desktop/flight.pln (case-insensitive)
     matching_snap = _sample_snapshot(lat=24.2617, lon=55.6092, on_ground=True)
-    loaded = store.get_plan(simconnect_pln_path=pln_file, snapshot=matching_snap)
+    loaded = store.get_plan(snapshot=matching_snap)
     assert loaded is not None and loaded.destination_id == "OMAL"
-    assert store.source_kind == "simconnect"
+    assert store.source_kind == "desktop"
 
-    # 2. New career mission starts in Japan (RJTT) while stale CUSTOMFLIGHT.PLN remains on disk -> rejected!
+    # 2. New career mission starts in Japan (RJTT) while stale flight.pln remains on Desktop -> rejected!
     tokyo_snap = _sample_snapshot(lat=35.5494, lon=139.7798, on_ground=True)
-    stale = store.get_plan(simconnect_pln_path=pln_file, snapshot=tokyo_snap)
+    stale = store.get_plan(snapshot=tokyo_snap)
     assert stale is None
     assert store.source_kind == "rejected_stale"
     assert store.last_rejection_reason is not None
 
     # 3. Same region but GPS approach airport points to a different mission airport (OMDB != OMAL) -> rejected!
     diff_apt_snap = _sample_snapshot(lat=24.2617, lon=55.6092, on_ground=False, gps_app_apt="OMDB", gps_app_id="ILS 30L")
-    stale_apt = store.get_plan(simconnect_pln_path=pln_file, snapshot=diff_apt_snap)
+    stale_apt = store.get_plan(snapshot=diff_apt_snap)
     assert stale_apt is None
     assert "OMDB" in (store.last_rejection_reason or "")
 
-    # 4. When SimConnect reports no active flight plan (None), cached plan MUST be forgotten (not retained)
-    assert store.get_plan(simconnect_pln_path=pln_file, snapshot=matching_snap) is not None
-    assert store.get_plan(simconnect_pln_path=None, snapshot=matching_snap) is None
+    # 4. Overwriting flight.pln reloads automatically; removing it clears cached plan immediately
+    assert store.get_plan(snapshot=matching_snap) is not None
+    pln_file.unlink()
+    assert store.get_plan(snapshot=matching_snap) is None
     assert store.source_kind == "none"
 
 
@@ -212,82 +220,6 @@ def test_validate_proposal_ap_and_nav1_safety_guards() -> None:
     gnd_snap = _sample_snapshot(on_ground=True)
     _, err_gnd = validate_proposal({"ap_master": True}, gnd_snap)
     assert err_gnd is not None
-
-
-def test_immediate_rest_ap_and_ils_execution() -> None:
-    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
-    monitor.start()
-    try:
-        ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
-        brain = JaimeBrain(api_key="dummy", autopilot=ap)
-        snap = _sample_snapshot(hdg=335.0, on_ground=False)
-
-        responses = [
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "functionCall": {
-                                        "name": "set_autopilot_actions",
-                                        "args": {
-                                            "sync_heading_to_current": True,
-                                            "heading_mode": True,
-                                        },
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "functionCall": {
-                                        "name": "set_autopilot_actions",
-                                        "args": {
-                                            "nav1_freq_mhz": 109.30,
-                                            "nav1_course_deg": 120,
-                                            "approach_mode": True,
-                                        },
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-        ]
-        brain._post_gemini = lambda _model, _payload: responses.pop(0)  # type: ignore[method-assign]
-
-        # Single-turn immediate execution (no readback / confirmation step)
-        t1 = brain.handle_user_parts([{"text": "現在方位をヘディングにしてオン"}], snap, None)
-        assert t1.action_log is not None and "[EXEC OK]" in t1.action_log
-        assert "335" in t1.reply_text and "セットしました" in t1.reply_text
-        after1 = monitor.refresh_now()
-        assert after1 is not None and round(after1.ap_hdg_bug_deg) == 335 and after1.ap_hdg_lock is True
-
-        # Direct ILS frequency + course + APR execution
-        t2 = brain.handle_user_parts([{"text": "ILS 109.30 コース120 アプローチオン"}], snap, None)
-        assert t2.action_log is not None and "[EXEC OK]" in t2.action_log
-        assert "109.30" in t2.reply_text and "セットしました" in t2.reply_text
-        after2 = monitor.refresh_now()
-        assert after2 is not None
-        assert abs(after2.nav1_active_mhz - 109.30) < 0.01
-        assert round(after2.nav1_obs_deg) == 120
-        assert after2.ap_apr_lock is True
-
-        # Reset clears prior mission history
-        assert len(brain.history) > 0
-        brain.reset_session("new mission")
-        assert len(brain.history) == 0
-    finally:
-        monitor.stop()
 
 
 def test_live_brain_immediate_ap_auto_ils_and_session_end(tmp_path: Path) -> None:
@@ -613,34 +545,67 @@ def test_ourairports_csv_parser_and_local_cache_lookup(tmp_path: Path) -> None:
     assert db.lookup_latlon("LFLJ") == (45.396702, 6.63472)
 
 
-def test_reload_flight_plan_and_airport_coordinates_tools(tmp_path: Path) -> None:
+def test_cli_destination_and_airport_coordinates_tools(tmp_path: Path) -> None:
     cache_file = tmp_path / "airports.csv"
     cache_file.write_text(SAMPLE_OURAIRPORTS_CSV, encoding="utf-8")
     db = AirportDatabase(cache_path=cache_file, allow_network=False)
 
-    # .PLN without coordinates -> enriched automatically from OurAirports!
-    no_lla_pln = tmp_path / "CUSTOMFLIGHT.PLN"
-    no_lla_pln.write_text(
-        """<?xml version="1.0" encoding="UTF-8"?>
-<SimBase.Document>
-    <FlightPlan.FlightPlan>
-        <DepartureID>OMAL</DepartureID>
-        <DestinationID>RJTT</DestinationID>
-        <Title>OMAL - RJTT</Title>
-        <FPType>IFR</FPType>
-        <CruisingAlt>28000.000</CruisingAlt>
-    </FlightPlan.FlightPlan>
-</SimBase.Document>
-""",
-        encoding="utf-8",
-    )
+    # 1. parse_destination_args validates optional 4-char ICAO + optional runway
+    assert parse_destination_args(None, None) == (None, None)
+    assert parse_destination_args("rjtt", None) == ("RJTT", None)
+    assert parse_destination_args("rjtt", "25r") == ("RJTT", "25R")
+    assert parse_destination_args("LFLJ", "4") == ("LFLJ", "04")
+    with pytest.raises(ValueError):
+        parse_destination_args(None, "25R")
+    with pytest.raises(ValueError):
+        parse_destination_args("25R", None)
+    with pytest.raises(ValueError):
+        parse_destination_args("RJTT", "99Z")
+
+    # 2. CLI parser accepts optional positional destination and runway (with or without flags)
+    parser = build_parser()
+    a_empty = parser.parse_args([])
+    assert a_empty.destination is None and a_empty.runway is None
+    a_apt = parser.parse_args(["RJTT"])
+    assert a_apt.destination == "RJTT" and a_apt.runway is None
+    a_both = parser.parse_args(["RJTT", "25R", "--mock"])
+    assert a_both.destination == "RJTT" and a_both.runway == "25R" and a_both.mock is True
+    a_flags_first = parser.parse_args(["--mock", "RJTT", "25R"])
+    assert a_flags_first.destination == "RJTT" and a_flags_first.runway == "25R" and a_flags_first.mock is True
+
+    # 3. FlightPlanStore with CLI destination ignores Desktop/flight.pln and survives clear()
+    stale_pln = tmp_path / "flight.PLN"
+    stale_pln.write_text(SAMPLE_MSFS2024_PLN, encoding="utf-8")
+    rjtt = db.lookup("RJTT")
+    assert rjtt is not None
+
+    disabled_store = FlightPlanStore(desktop_dirs=[tmp_path], enable_pln=False)
+    assert disabled_store.get_plan() is None
 
     store = FlightPlanStore(
-        pln_path=no_lla_pln,
-        auto_desktop=False,
-        allow_msfs_default_pln=False,
-        airport_latlon_lookup=db.lookup_latlon,
+        desktop_dirs=[tmp_path],
+        destination_icao="RJTT",
+        destination_runway="25R",
+        destination_name=rjtt.name,
+        destination_latlon=(rjtt.lat_deg, rjtt.lon_deg),
+        enable_pln=False,
     )
+    store.clear()
+    dest_plan = store.get_plan()
+    assert dest_plan is not None
+    assert store.source_kind == "cli"
+    assert dest_plan.is_destination_only is True
+    assert dest_plan.destination_id == "RJTT"
+    assert dest_plan.effective_arrival_runway() == "25R"
+    assert dest_plan.destination_latlon is not None
+    assert abs(dest_plan.destination_latlon[0] - 35.552258) < 0.0001
+    assert "RJTT" in dest_plan.to_prompt_text()
+    assert "RWY 25R" in dest_plan.to_prompt_text()
+
+    # 4. reload_flight_plan tool is removed from Live tool declarations
+    tool_names = [d["name"] for d in _build_live_tools()[0]["functionDeclarations"]]
+    assert "reload_flight_plan" not in tool_names
+
     monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
     monitor.start()
     ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
@@ -655,47 +620,55 @@ def test_reload_flight_plan_and_airport_coordinates_tools(tmp_path: Path) -> Non
         snap = _sample_snapshot(lat=35.0, lon=139.0, on_ground=False)
         logs: list[str] = []
 
-        # 1. reload_flight_plan tool reloads and enriches departure/destination lat/lon
-        resp_reload, ended = asyncio.run(
-            live._handle_tool_call({"id": "r1", "name": "reload_flight_plan", "args": {}}, snap, None, logs)
-        )
-        assert resp_reload["status"] == "ok"
-        assert ended is False
-        assert "OMAL" in resp_reload["flight_plan"] and "RJTT" in resp_reload["flight_plan"]
-        enriched = store.get_plan()
-        assert enriched is not None and enriched.destination_latlon is not None
-        assert abs(enriched.destination_latlon[0] - 35.552258) < 0.0001
+        # Context prompt clearly shows startup-specified destination & runway
+        ctx = live._build_context_text(snap, dest_plan)
+        assert "【目的地（起動時指定）】" in ctx
+        assert "RJTT" in ctx and "RWY 25R" in ctx
 
-        # 2. lookup_airport_coordinates tool returns coordinates + bearing & distance
+        # locate_target with empty target defaults to CLI destination airport
         resp_apt, _ = asyncio.run(
             live._handle_tool_call(
-                {"id": "a1", "name": "lookup_airport_coordinates", "args": {"icao_code": "RJTT"}},
+                {"id": "a1", "name": "locate_target", "args": {}},
                 snap,
-                enriched,
+                dest_plan,
                 logs,
             )
         )
         assert resp_apt["status"] == "ok"
+        assert resp_apt["icao_code"] == "RJTT"
         assert resp_apt["source"] == "OurAirports"
         assert abs(resp_apt["latitude_deg"] - 35.55226) < 0.001
         assert resp_apt["elevation_ft"] == 35
         assert "distance_nm" in resp_apt and "bearing_mag_deg" in resp_apt
 
-        # 3. Virtual Direct-To to 4-letter ICAO resolves instantly from OurAirports without Web search
+        # Virtual Direct-To to 4-letter ICAO resolves instantly from OurAirports without Web search
         resp_dto, _ = asyncio.run(
             live._handle_tool_call(
                 {"id": "d3", "name": "direct_to_waypoint", "args": {"target": "LFLJ"}},
                 snap,
-                None,
+                dest_plan,
                 logs,
             )
         )
         assert resp_dto["status"] == "executed_ok"
         assert resp_dto["source"] == "OurAirports"
         assert "LFLJ" in resp_dto["summary"]
+
+        # Context with no destination does not prompt for flight plan loading
+        ctx_empty = live._build_context_text(snap, None)
+        assert "【目的地】" in ctx_empty and "未指定" in ctx_empty
     finally:
         live.close()
         monitor.stop()
+
+
+def test_build_destination_plan_direct() -> None:
+    plan = build_destination_plan("kjfk", "31L", airport_name="JFK", airport_latlon=(40.6413, -73.7781))
+    assert plan.destination_id == "KJFK"
+    assert plan.effective_arrival_runway() == "31L"
+    assert plan.is_destination_only is True
+    assert "KJFK (JFK)" in plan.to_prompt_text()
+    assert "RWY 31L" in plan.to_prompt_text()
 
 
 def test_notepad_persistence_manual_edit_and_clear(tmp_path: Path) -> None:
@@ -815,83 +788,6 @@ def test_screen_inspection_parser_and_live_notepad_workflow(tmp_path: Path) -> N
         assert "LFLJ" not in ctx_after and "現在メモはありません" in ctx_after
     finally:
         live.close()
-        monitor.stop()
-
-
-def test_rest_brain_screen_and_notepad_workflow(tmp_path: Path) -> None:
-    memo_file = tmp_path / "rest_memo.local.txt"
-    pad = FlightNotepad(path=memo_file)
-    fake_capturer = ScreenCapturer(
-        monitor_index=1,
-        capture_fn=lambda idx: CapturedScreen(jpeg_bytes=b"\xff\xd8\xff\xd9", width=1920, height=1080, monitor_index=idx),
-    )
-
-    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
-    monitor.start()
-    try:
-        ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
-        brain = JaimeBrain(api_key="dummy", autopilot=ap, notepad=pad, screen_capturer=fake_capturer)
-        snap = _sample_snapshot()
-
-        brain._inspect_screen = (  # type: ignore[method-assign]
-            lambda q, save_to_note=False, note_focus="", snapshot=None: (
-                "目的地は羽田空港RJTT、標高35フィート、RWY 34LのILSは111.70です。",
-                "目的地: RJTT 羽田空港 / 標高: 35ft / RWY34L ILS: 111.70" if save_to_note else None,
-                "1920x1080 monitor=1 (1KB)",
-            )
-        )
-        responses = [
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "functionCall": {
-                                        "name": "inspect_screen",
-                                        "args": {
-                                            "question": "フライトプランを見て目的地・高度・ILSをメモして",
-                                            "save_to_note": True,
-                                            "note_focus": "目的地・標高・ILS",
-                                        },
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-            {
-                "candidates": [
-                    {
-                        "content": {
-                            "parts": [
-                                {
-                                    "functionCall": {
-                                        "name": "clear_notes",
-                                        "args": {},
-                                    }
-                                }
-                            ]
-                        }
-                    }
-                ]
-            },
-        ]
-        brain._post_gemini = lambda _model, _payload: responses.pop(0)  # type: ignore[method-assign]
-
-        t1 = brain.handle_user_parts([{"text": "フライトプランを見てメモして"}], snap, None)
-        assert t1.action_log is not None and "[SCREEN+MEMO]" in t1.action_log
-        assert "111.70" in pad.read_text()
-        assert "111.70" in brain._build_context_block(snap, None)
-        assert len(brain.history) > 0
-
-        t2 = brain.handle_user_parts([{"text": "メモをすべて消去して"}], snap, None)
-        assert t2.action_log is not None and "[MEMO CLEAR]" in t2.action_log
-        assert "消去しました" in t2.reply_text
-        assert pad.is_empty()
-        assert len(brain.history) == 0
-    finally:
         monitor.stop()
 
 
@@ -1259,17 +1155,16 @@ def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
     clock_ja, sec36 = format_clock_direction_ja(rel)
     assert clock_ja == "3時より少し右" and sec36 == 10
 
-    # Live & REST lookup_airport_coordinates (explicit ICAO and auto-nearest when omitted)
+    # Live locate_target (explicit ICAO and auto-nearest when omitted)
     monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
     monitor.start()
     ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
     live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0, airport_db=apt_db)
-    rest = JaimeBrain(api_key="dummy", autopilot=ap, airport_db=apt_db)
     try:
         logs: list[str] = []
         resp_live, _ = asyncio.run(
             live._handle_tool_call(
-                {"id": "clk1", "name": "lookup_airport_coordinates", "args": {"icao_code": "SBRJ"}},
+                {"id": "clk1", "name": "locate_target", "args": {"target": "SBRJ"}},
                 snap,
                 None,
                 logs,
@@ -1280,10 +1175,10 @@ def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
         assert resp_live["clock_sector_36"] == 10
         assert 4.0 <= resp_live["distance_nm"] <= 6.0
 
-        # Empty icao_code auto-locates nearest airport (SBRJ)
+        # Empty target auto-locates nearest airport (SBRJ)
         resp_near, _ = asyncio.run(
             live._handle_tool_call(
-                {"id": "clk2", "name": "lookup_airport_coordinates", "args": {}},
+                {"id": "clk2", "name": "locate_target", "args": {}},
                 snap,
                 None,
                 logs,
@@ -1292,19 +1187,6 @@ def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
         assert resp_near["status"] == "ok"
         assert resp_near["icao_code"] == "SBRJ"
         assert resp_near["clock_direction_ja"] == "3時より少し右"
-
-        # REST reply speaks clock direction & distance directly
-        rest._post_gemini = lambda _m, _p: {  # type: ignore[method-assign]
-            "candidates": [
-                {
-                    "content": {
-                        "parts": [{"functionCall": {"name": "lookup_airport_coordinates", "args": {"icao_code": "SBRJ"}}}]
-                    }
-                }
-            ]
-        }
-        t_rest = rest.handle_user_parts([{"text": "SBRJはどこ？"}], snap, None)
-        assert "3時より少し右" in t_rest.reply_text and "マイル" in t_rest.reply_text
 
         # Waypoint support: Live GPS next waypoint + named .PLN waypoint (ALAIN)
         pln_file = tmp_path / "wp.PLN"
@@ -1327,7 +1209,7 @@ def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
         assert "12時" in wp_snap.to_glass_cockpit_text()
         resp_wp_next, _ = asyncio.run(
             live._handle_tool_call(
-                {"id": "clk3", "name": "lookup_airport_coordinates", "args": {"icao_code": "next"}},
+                {"id": "clk3", "name": "locate_target", "args": {"target": "next"}},
                 wp_snap,
                 plan,
                 logs,
@@ -1339,7 +1221,7 @@ def test_36_sector_clock_direction_and_airport_locator(tmp_path: Path) -> None:
 
         resp_wp_named, _ = asyncio.run(
             live._handle_tool_call(
-                {"id": "clk4", "name": "lookup_airport_coordinates", "args": {"icao_code": "ALAIN"}},
+                {"id": "clk4", "name": "locate_target", "args": {"target": "ALAIN"}},
                 wp_snap,
                 plan,
                 logs,
@@ -1372,7 +1254,6 @@ def test_flight_guard_career_mode_warnings_cooldown_and_toggle(tmp_path: Path) -
         flaps: float = 0.0,
         bank: float = 0.0,
         overspeed: bool = False,
-        stall: bool = False,
         ldg_light: bool = True,
         on_ground: bool = False,
         ts: float = 100.0,
@@ -1386,7 +1267,6 @@ def test_flight_guard_career_mode_warnings_cooldown_and_toggle(tmp_path: Path) -
                 "FLAPS HANDLE PERCENT": flaps,
                 "PLANE BANK DEGREES": bank,
                 "OVERSPEED WARNING": 1 if overspeed else 0,
-                "STALL WARNING": 1 if stall else 0,
                 "LIGHT LANDING": 1 if ldg_light else 0,
                 "SIM ON GROUND": 1 if on_ground else 0,
             },
@@ -1416,8 +1296,8 @@ def test_flight_guard_career_mode_warnings_cooldown_and_toggle(tmp_path: Path) -
         assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=130.0)) == []
         assert guard.on_snapshot(_air_snap(alt=5000.0, ias=150.0, bank=38.0, ts=132.0)) == ["warn_bank"]
 
-        # 6. Stall warning is intentionally disabled so it never overlaps cockpit stick shaker
-        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=72.0, stall=True, ts=140.0)) == []
+        # 6. Stall warning is intentionally omitted (never emitted even at low IAS)
+        assert guard.on_snapshot(_air_snap(alt=5000.0, ias=72.0, ts=140.0)) == []
 
         # 7. Descending through 10,000ft with landing lights OFF -> warn_landing_lights
         assert guard.on_snapshot(_air_snap(alt=10400.0, ias=200.0, ldg_light=False, ts=150.0)) == []
@@ -1449,7 +1329,7 @@ def test_moza_rotary_mode_switch_profiles_and_approach_suppression(tmp_path: Pat
     assert profile_for_mode_button(17) == AircraftGuardProfile.OFF
     assert profile_for_mode_button(18) == AircraftGuardProfile.UNKNOWN
     assert profile_for_mode_button(19) == AircraftGuardProfile.PC12
-    assert profile_for_mode_button(20) == AircraftGuardProfile.UNKNOWN
+    assert profile_for_mode_button(20) == AircraftGuardProfile.C172_NEOFLY
     assert profile_for_mode_button(21) == AircraftGuardProfile.UNKNOWN
     assert profile_for_mode_button(None) == AircraftGuardProfile.UNKNOWN
 
@@ -1526,12 +1406,162 @@ def test_moza_rotary_mode_switch_profiles_and_approach_suppression(tmp_path: Pat
         monitor.stop()
 
 
+def test_c172_neofly_online_mode_20_rules_and_context(tmp_path: Path) -> None:
+    from jaime.approach import C172_GEAR_HEIGHT_FT, ApproachAssistant, ApproachVoicePlayer, VOICE_FILE_SPECS
+    from jaime.airports import RunwayDatabase
+    from jaime.flight_guard import (
+        AircraftGuardProfile,
+        FlightGuard,
+        has_retractable_gear_for_profile,
+        profile_for_mode_button,
+    )
+
+    for key in (
+        "warn_taxi_speed",
+        "warn_taxi_landing_light",
+        "warn_beacon_off",
+        "warn_g_force",
+        "warn_landing_lights_approach",
+        "warn_hard_landing",
+    ):
+        assert key in VOICE_FILE_SPECS
+
+    assert profile_for_mode_button(20) == AircraftGuardProfile.C172_NEOFLY
+    assert has_retractable_gear_for_profile(AircraftGuardProfile.C172_NEOFLY) is False
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    voice = ApproachVoicePlayer(voices_dir=tmp_path / "empty")
+    guard = FlightGuard(monitor=monitor, voice=voice, enabled=True, profile=AircraftGuardProfile.C172_NEOFLY, cooldown_s=15.0)
+    ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
+    live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0, flight_guard=guard)
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(SAMPLE_OURAIRPORTS_CSV, encoding="utf-8")
+    rwy_csv = tmp_path / "runways.csv"
+    rwy_csv.write_text(SAMPLE_OURAIRPORTS_RUNWAYS_CSV, encoding="utf-8")
+    assistant = ApproachAssistant(
+        monitor=monitor,
+        airport_db=AirportDatabase(cache_path=apt_csv, allow_network=False),
+        runway_db=RunwayDatabase(cache_path=rwy_csv, allow_network=False),
+        voices_dir=tmp_path / "empty",
+        gear_height_ft=C172_GEAR_HEIGHT_FT,
+        has_retractable_gear=False,
+    )
+
+    def _c172_snap(
+        *,
+        on_ground: bool = False,
+        ias: float = 100.0,
+        gs: float = 100.0,
+        vs: float = 0.0,
+        alt_msl: float = 3000.0,
+        alt_agl: float = 2000.0,
+        barber: float = 0.0,
+        flaps: float = 0.0,
+        bank: float = 0.0,
+        g_force: float = 1.0,
+        eng_comb: bool = True,
+        park_brk: bool = False,
+        ldg_light: bool = False,
+        beacon: bool = True,
+        strobe: bool = False,
+        gear_pct: float = 0.0,
+        ts: float = 100.0,
+    ) -> TelemetrySnapshot:
+        return TelemetrySnapshot.from_simdata(
+            {
+                "TITLE": "Cessna Skyhawk G1000",
+                "SIM ON GROUND": 1 if on_ground else 0,
+                "AIRSPEED INDICATED": ias,
+                "GROUND VELOCITY": gs,
+                "VERTICAL SPEED": vs,
+                "PLANE ALTITUDE": alt_msl,
+                "PLANE ALT ABOVE GROUND": alt_agl,
+                "AIRSPEED BARBER POLE": barber,
+                "FLAPS HANDLE PERCENT": flaps,
+                "PLANE BANK DEGREES": bank,
+                "G FORCE": g_force,
+                "GENERAL ENG COMBUSTION:1": 1 if eng_comb else 0,
+                "BRAKE PARKING POSITION": 1 if park_brk else 0,
+                "LIGHT LANDING": 1 if ldg_light else 0,
+                "LIGHT BEACON": 1 if beacon else 0,
+                "LIGHT STROBE": 1 if strobe else 0,
+                "GEAR TOTAL PCT EXTENDED": gear_pct,
+            },
+            ts=ts,
+        )
+
+    try:
+        # Context mentions C172 G1000 / NeoFly Online and AP tools are allowed (GFC 700 AP)
+        ctx = live._build_context_text(_c172_snap(), None)
+        assert "C172 G1000 / NeoFly Online" in ctx and "AP搭載" in ctx
+        assert assistant.gear_height_ft == C172_GEAR_HEIGHT_FT
+        ap_logs: list[str] = []
+        ap_resp, _ = asyncio.run(
+            live._handle_tool_call(
+                {"id": "ap_hdg", "name": "set_autopilot_actions", "args": {"heading_deg": 180, "heading_mode": True}},
+                _c172_snap(),
+                None,
+                ap_logs,
+            )
+        )
+        assert ap_resp["status"] == "executed_ok"
+
+        # Fixed-gear C172 must NOT emit gear_warning even if gear SimVar reports 0
+        target, err = assistant.start("LFLJ", "04", snapshot=_c172_snap(alt_msl=7200.0, alt_agl=600.0, gear_pct=0.0))
+        assert err is None and target is not None
+        assert "gear_warning" not in assistant.on_snapshot(
+            _c172_snap(alt_msl=7000.0, alt_agl=400.0, gear_pct=0.0, ts=101.0)
+        )
+        assistant.stop("test")
+
+        # 1. Engine start without beacon or strobe -> warn_beacon_off
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=0.0, eng_comb=False, park_brk=True, beacon=False, strobe=False, ts=1.0)) == []
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=0.0, eng_comb=True, park_brk=True, beacon=False, strobe=False, ts=2.0)) == ["warn_beacon_off"]
+
+        # 2. Daytime small-single landing light warnings are optional in NeoFly Online (no false alarms)
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=10.0, ldg_light=True, ts=10.0)) == []
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=10.0, ldg_light=True, ts=14.0)) == []
+
+        # 3. Taxi speed real limit: below 74 km/h (~40 kt) -> warn at 35 kt (26 kt OK, 36 kt warns)
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=26.0, ldg_light=False, ts=18.0)) == []
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=36.0, ldg_light=False, ts=20.0)) == ["warn_taxi_speed"]
+        # Takeoff roll with landing lights ON >= 35 kt must NOT warn taxi speed
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=45.0, ldg_light=True, ts=30.0)) == []
+
+        # 4. C172 airborne: flaps 10 (105 kt warn) & flaps 20-30 (80 kt warn); Vne 156 warn / 162 overspeed
+        assert guard.on_snapshot(_c172_snap(ias=106.0, flaps=33.0, ts=40.0)) == ["warn_flaps_speed"]
+        assert guard.on_snapshot(_c172_snap(ias=82.0, flaps=66.0, ts=60.0)) == ["warn_flaps_speed"]
+        assert guard.on_snapshot(_c172_snap(ias=157.0, flaps=0.0, ts=70.0)) == ["warn_vmo"]
+        assert guard.on_snapshot(_c172_snap(ias=163.0, flaps=0.0, ts=72.0)) == ["warn_overspeed"]
+
+        # 5. Bank: > 35 deg sustained >= 1.5s warns
+        assert guard.on_snapshot(_c172_snap(ias=105.0, bank=30.0, ts=80.0)) == []
+        assert guard.on_snapshot(_c172_snap(ias=105.0, bank=37.0, ts=85.0)) == []
+        assert guard.on_snapshot(_c172_snap(ias=105.0, bank=37.0, ts=87.0)) == ["warn_bank"]
+
+        # 6. G-force warning
+        assert guard.on_snapshot(_c172_snap(ias=105.0, g_force=2.7, ts=90.0)) == ["warn_g_force"]
+
+        # 7. Approach descending through 1,000 ft AGL with landing lights OFF -> no alarm (optional by day)
+        assert guard.on_snapshot(_c172_snap(alt_agl=1300.0, vs=-400.0, ldg_light=False, ts=100.0)) == []
+        assert guard.on_snapshot(_c172_snap(alt_agl=950.0, vs=-600.0, ldg_light=False, ts=102.0)) == []
+
+        # 8. Hard landing on touchdown transition (previous airborne VS <= -500 fpm)
+        assert guard.on_snapshot(_c172_snap(on_ground=True, gs=48.0, vs=0.0, alt_agl=0.0, ldg_light=True, ts=110.0)) == ["warn_hard_landing"]
+    finally:
+        assistant.close()
+        guard.stop()
+        voice.stop()
+        live.close()
+        monitor.stop()
+
+
 def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
     monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
     monitor.start()
     ap = AutopilotController(monitor=monitor, verify_delay_s=0.0)
     live = GeminiLiveBrain(api_key="dummy", autopilot=ap, idle_timeout_s=10.0)
-    rest = JaimeBrain(api_key="dummy", autopilot=ap)
     try:
         logs: list[str] = []
         # 1. Landing lights ONLY must be rejected as manual-only (never written to MSFS)
@@ -1590,25 +1620,21 @@ def test_overhead_lights_and_cabin_signs_idempotent_execution() -> None:
         snap2 = monitor.refresh_now()
         assert snap2 is not None and snap2.no_smoking_on is True and snap2.seatbelts_on is True
 
-        # 4. Turn them OFF via REST tool
-        rest._post_gemini = lambda _m, _p: {  # type: ignore[method-assign]
-            "candidates": [
+        # 4. Turn them OFF via Live tool
+        resp3, _ = asyncio.run(
+            live._handle_tool_call(
                 {
-                    "content": {
-                        "parts": [
-                            {
-                                "functionCall": {
-                                    "name": "set_lights_and_cabin_signs",
-                                    "args": {"taxi_lights": False, "seatbelts": False, "no_smoking": False},
-                                }
-                            }
-                        ]
-                    }
-                }
-            ]
-        }
-        t_rest = rest.handle_user_parts([{"text": "タキシング灯とシートベルトと禁煙オフ"}], snap2, None)
-        assert "セットしました" in t_rest.reply_text
+                    "id": "ov3",
+                    "name": "set_lights_and_cabin_signs",
+                    "args": {"taxi_lights": False, "seatbelts": False, "no_smoking": False},
+                },
+                snap2,
+                None,
+                logs,
+            )
+        )
+        assert resp3["status"] == "executed_ok"
+        assert "セットしました" in resp3["summary"]
         snap3 = monitor.refresh_now()
         assert snap3 is not None
         assert snap3.taxi_lights_on is False
@@ -1662,6 +1688,259 @@ def test_overhead_cabin_signs_legacy_fallback_and_input_event_readback_warning()
         assert "シートベルトサイン=OFF" in res.summary_ja
     finally:
         monitor_ie.stop()
+
+
+def test_neofly_log_parser_translation_dedupe_and_tail(tmp_path: Path) -> None:
+    from jaime.flight_guard import AircraftGuardProfile, watch_neofly_log_for_profile
+    from jaime.neofly_log import NeoFlyLogMonitor, parse_neofly_log_line, translate_neofly_message
+
+    assert watch_neofly_log_for_profile(AircraftGuardProfile.C172_NEOFLY) is True
+    assert watch_neofly_log_for_profile(AircraftGuardProfile.PC12) is False
+    assert watch_neofly_log_for_profile(AircraftGuardProfile.OFF) is False
+
+    # Parsing real NeoFly Tracker log format
+    p = parse_neofly_log_line("2026-12-30 07:00:14 ALERT    Loading in progress: hold the aircraft still (loading paused)")
+    assert p == ("2026-12-30 07:00:14", "ALERT", "Loading in progress: hold the aircraft still (loading paused)")
+    assert parse_neofly_log_line("    {}") is None
+
+    # Noise skipped
+    assert translate_neofly_message("SENT", "Mission status") is None
+    assert translate_neofly_message("RECEIVED", "Mission status: OK") is None
+    assert translate_neofly_message("LOCAL", "MSFS paused.") is None
+    assert translate_neofly_message("ALERT", "Tracker 1.2.7 available · Settings → Check for updates to install it.") is None
+
+    # Key real-world NeoFly Online messages passed through cleanly in English (no garbled short translations)
+    assert (
+        translate_neofly_message("ALERT", "MSFS payload 85 kg for 207 kg required (freight + pilot + crew): load.")
+        == "MSFS payload 85 kg for 207 kg required (freight + pilot + crew): load."
+    )
+    assert (
+        translate_neofly_message("ALERT", "Loading in progress: hold the aircraft still")
+        == "Loading in progress: hold the aircraft still"
+    )
+    assert (
+        translate_neofly_message("ALERT", "Took off before loading was complete: −20% on the loads")
+        == "Took off before loading was complete: −20% on the loads"
+    )
+    assert (
+        translate_neofly_message("ALERT", "Sim rate back to x1: required below 457\u00a0m.")
+        == "Sim rate back to x1: required below 457 m."
+    )
+    assert translate_neofly_message("LOCAL", "Landing: 5.2\u00a0m/s, 2.41 g") == "Landing: 5.2 m/s, 2.41 g"
+    assert (
+        translate_neofly_message("ALERT", "Crash: ground contact at 5.2\u00a0m/s.")
+        == "Crash: ground contact at 5.2 m/s."
+    )
+    assert (
+        translate_neofly_message("ALERT", "Mission failed · Crash in flight")
+        == "Mission failed, Crash in flight"
+    )
+    assert (
+        translate_neofly_message("ERROR", "Freight failed: Cargo · 130 kg (crash landing)")
+        == "Freight failed: Cargo, 130 kg (crash landing)"
+    )
+    assert (
+        translate_neofly_message("ALERT", "Engines on · Nav lights on. Small single by day.")
+        == "Engines on, Nav lights on. Small single by day."
+    )
+    assert (
+        translate_neofly_message("ALERT", "Taxi · Nav lights on, below 74\u00a0km/h.")
+        == "Taxi, Nav lights on, below 74 km/h."
+    )
+    # Unknown noisy LOCAL lines are ignored; unknown ALERT/ERROR lines pass through in English
+    assert translate_neofly_message("LOCAL", "Some internal debug line") is None
+    assert translate_neofly_message("ALERT", "Custom event happened.") == "Custom event happened."
+
+    # Optional explicit translator callback still works if supplied
+    assert (
+        translate_neofly_message(
+            "ALERT",
+            "Custom event happened.",
+            fallback_translator=lambda _t: "カスタム通知です。",
+        )
+        == "カスタム通知です。"
+    )
+
+    # Tail behavior: ignore pre-existing backlog, speak newly appended lines, dedupe consecutive duplicates
+    log_file = tmp_path / "tracker-2026-12-30.log"
+    log_file.write_text(
+        "2026-12-30 06:00:00 ALERT    Loading in progress: hold the aircraft still\n",
+        encoding="utf-8",
+    )
+    spoken: list[str] = []
+    now_clock = [100.0]
+    mon = NeoFlyLogMonitor(
+        logs_dir=tmp_path,
+        enabled=True,
+        dedupe_window_s=8.0,
+        speaker=spoken.append,
+        clock_fn=lambda: now_clock[0],
+        today_fn=lambda: "2026-12-30",
+    )
+    mon._seek_to_end()
+    assert mon.poll_once() == []
+
+    # Append duplicate Sim rate alert + server unreachable + ignored SENT line
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write("2026-12-30 07:09:56 SENT     Mission status\n")
+        fh.write("    {}\n")
+        fh.write("2026-12-30 07:09:56 ALERT    Sim rate back to x1: required below 457\u00a0m.\n")
+        fh.write("2026-12-30 07:09:56 ALERT    Sim rate back to x1: required below 457\u00a0m.\n")
+        fh.write("2026-12-30 07:30:09 ERROR    NeoFly server unreachable. Retrying automatically.\n")
+
+    batch = mon.poll_once()
+    assert len(batch) == 2
+    assert "Sim rate back to x1" in batch[0]
+    assert "NeoFly server unreachable" in batch[1]
+    assert spoken == batch
+
+    # Disabled (e.g. switched away from mode 20) ignores new lines
+    mon.set_enabled(False)
+    with log_file.open("a", encoding="utf-8") as fh:
+        fh.write("2026-12-30 07:31:07 LOCAL    Connection to the server restored\n")
+    assert mon.poll_once() == []
+
+
+def test_afk_guard_toggle_27_28_triggers_and_sim_pause(tmp_path: Path) -> None:
+    from jaime.afk_guard import AfkGuard, compute_destination_heading_diff_deg
+    from jaime.ptt import AFK_OFF_BUTTON, AFK_ON_BUTTON, DEFAULT_AFK_BUTTONS, select_rotary_button
+
+    assert DEFAULT_AFK_BUTTONS == (27, 28)
+    assert select_rotary_button({19, 27}, DEFAULT_AFK_BUTTONS) == AFK_ON_BUTTON
+    assert select_rotary_button({20, 28}, DEFAULT_AFK_BUTTONS) == AFK_OFF_BUTTON
+    assert select_rotary_button({19, 22}, DEFAULT_AFK_BUTTONS) is None
+
+    # Test plan with destination RJTT (35.552258, 139.779694)
+    apt_csv = tmp_path / "airports.csv"
+    apt_csv.write_text(SAMPLE_OURAIRPORTS_CSV, encoding="utf-8")
+    apt_db = AirportDatabase(cache_path=apt_csv, allow_network=False)
+    pln_file = tmp_path / "rjtt.PLN"
+    pln_file.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<SimBase.Document>
+    <FlightPlan.FlightPlan>
+        <DepartureID>OMAL</DepartureID>
+        <DestinationID>RJTT</DestinationID>
+        <Title>OMAL - RJTT</Title>
+        <FPType>IFR</FPType>
+    </FlightPlan.FlightPlan>
+</SimBase.Document>
+""",
+        encoding="utf-8",
+    )
+    store = FlightPlanStore(pln_path=pln_file, airport_latlon_lookup=apt_db.lookup_latlon)
+
+    monitor = TelemetryMonitor(poll_interval_s=5.0, use_mock=True)
+    monitor.start()
+    spoken: list[str] = []
+    guard = AfkGuard(
+        monitor=monitor,
+        flight_plan_store=store,
+        airport_db=apt_db,
+        speaker=spoken.append,
+        armed=False,
+        repeat_alert_interval_s=10.0,
+    )
+
+    def _pause_count() -> int:
+        assert monitor._sc is not None
+        return sum(1 for evt, _val in monitor._sc.event_history if evt == "PAUSE_TOGGLE")  # type: ignore[attr-defined]
+
+    def _snap(
+        *,
+        lat: float = 35.0,
+        lon: float = 139.7797,
+        hdg_true: float = 0.0,
+        alt: float = 5000.0,
+        alt_bug: float = 5000.0,
+        alt_lock: bool = True,
+        ap_master: bool = True,
+        nav_lock: bool = True,
+        gps_active: bool = True,
+        on_ground: bool = False,
+        ts: float = 100.0,
+    ) -> TelemetrySnapshot:
+        data: dict[str, object] = {
+            "TITLE": "Cessna Skyhawk G1000",
+            "PLANE LATITUDE": lat,
+            "PLANE LONGITUDE": lon,
+            "PLANE HEADING DEGREES MAGNETIC": hdg_true,
+            "PLANE HEADING DEGREES TRUE": hdg_true,
+            "PLANE ALTITUDE": alt,
+            "AUTOPILOT MASTER": 1 if ap_master else 0,
+            "AUTOPILOT ALTITUDE LOCK": 1 if alt_lock else 0,
+            "AUTOPILOT ALTITUDE LOCK VAR": alt_bug,
+            "AUTOPILOT NAV1 LOCK": 1 if nav_lock else 0,
+            "GPS IS ACTIVE FLIGHT PLAN": 1 if gps_active else 0,
+            "SIM ON GROUND": 1 if on_ground else 0,
+        }
+        return TelemetrySnapshot.from_simdata(data, ts=ts)
+
+    try:
+        # 1. Button 28 (unarmed) -> never triggers even with huge deviation
+        assert guard.on_snapshot(_snap(alt=3000.0, hdg_true=120.0)) is None
+        assert _pause_count() == 0
+
+        # 2. Armed (Button 27) but AP Master OFF -> never triggers
+        guard.set_armed(True, button=AFK_ON_BUTTON)
+        assert guard.on_snapshot(_snap(ap_master=False, alt=3000.0, hdg_true=120.0)) is None
+        assert _pause_count() == 0
+
+        # 3. Destination 20 NM proximity crossing (~33 NM -> ~18 NM) -> triggers PAUSE_TOGGLE once + call
+        assert guard.on_snapshot(_snap(lat=35.00, hdg_true=0.0, ts=100.0)) is None
+        msg_dist = guard.on_snapshot(_snap(lat=35.25, hdg_true=0.0, ts=101.0))
+        assert msg_dist is not None and "RJTT" in msg_dist and "20マイル" in msg_dist
+        assert _pause_count() == 1
+        # Within repeat window: silent and NO second PAUSE_TOGGLE
+        assert guard.on_snapshot(_snap(alt=3000.0, ts=105.0)) is None
+        assert _pause_count() == 1
+        # After 10s while still in Button 27: repeats voice callout ONLY (never sends PAUSE_TOGGLE again!)
+        msg_repeat = guard.on_snapshot(_snap(alt=3000.0, ts=112.0))
+        assert msg_repeat == "大変です機長！"
+        assert _pause_count() == 1
+
+        # 4. Reset via Button 28 -> re-arm at Button 27; altitude drop >= 500 ft triggers
+        guard.set_armed(False, button=AFK_OFF_BUTTON)
+        guard.set_armed(True, button=AFK_ON_BUTTON)
+        assert guard.on_snapshot(_snap(lat=35.48, hdg_true=120.0)) is None  # Inside 20 NM -> no 20NM/heading alarm
+        assert guard.on_snapshot(_snap(lat=35.48, hdg_true=120.0, alt=5000.0, alt_bug=5000.0)) is None  # Capture ALT
+        msg_drop = guard.on_snapshot(_snap(lat=35.48, hdg_true=120.0, alt=4480.0, alt_bug=5000.0))
+        assert msg_drop is not None and "下に" in msg_drop
+        assert _pause_count() == 2
+
+        # 5. Altitude target change (climb/descent transition) does NOT false-trigger; climb >= 1000 ft DOES trigger
+        guard.set_armed(False, button=AFK_OFF_BUTTON)
+        guard.set_armed(True, button=AFK_ON_BUTTON)
+        assert guard.on_snapshot(_snap(hdg_true=335.0, alt=5000.0, alt_bug=5000.0)) is None  # Within +-30° (north wrap)
+        assert guard.on_snapshot(_snap(hdg_true=25.0, alt=5000.0, alt_bug=8000.0)) is None  # Within +-30°, new target
+        assert guard.on_snapshot(_snap(hdg_true=0.0, alt=8050.0, alt_bug=8000.0)) is None  # Captured at 8000
+        msg_climb = guard.on_snapshot(_snap(hdg_true=0.0, alt=9050.0, alt_bug=8000.0))
+        assert msg_climb is not None and "上に" in msg_climb
+        assert _pause_count() == 3
+
+        # 6. Heading deviation > 30° from destination triggers immediately (even in HDG mode / NAV OFF)
+        guard.set_armed(False, button=AFK_OFF_BUTTON)
+        guard.set_armed(True, button=AFK_ON_BUTTON)
+        assert guard.on_snapshot(_snap(nav_lock=False, hdg_true=330.5)) is None  # ~29.5° left (OK)
+        assert compute_destination_heading_diff_deg(_snap(hdg_true=325.0), (rjtt_lat := 35.552258, 139.779694)) > 30.0
+        assert rjtt_lat > 35.0
+        msg_hdg = guard.on_snapshot(_snap(nav_lock=False, hdg_true=325.0))
+        assert msg_hdg is not None and "RJTT" in msg_hdg and "方位" in msg_hdg
+        assert _pause_count() == 4
+        assert len(spoken) == 5  # 4 initial triggers + 1 repeat callout
+        assert all(text == "大変です機長！" for text in spoken)
+
+        # 7. Exact north-wrap right-side check (> 30° right) also triggers
+        guard.set_armed(False, button=AFK_OFF_BUTTON)
+        guard.set_armed(True, button=AFK_ON_BUTTON)
+        assert guard.on_snapshot(_snap(nav_lock=False, hdg_true=29.0)) is None  # ~29° right (OK)
+        msg_hdg_r = guard.on_snapshot(_snap(nav_lock=False, hdg_true=35.0))  # ~35° right (NG)
+        assert msg_hdg_r is not None and "方位" in msg_hdg_r
+        assert _pause_count() == 5
+    finally:
+        monitor.stop()
+
+
 
 
 
